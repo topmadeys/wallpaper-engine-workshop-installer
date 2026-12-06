@@ -1,6 +1,6 @@
 [package]
 name = "wallpaper-workshop-gui"
-version = "1.1.1"
+version = "1.2.0"
 edition = "2021"
 rust-version = "1.81"
 description = "Desktop GUI for the Wallpaper Workshop Installer."
@@ -19,7 +19,8 @@ wallpaper-workshop-installer = { path = ".." }
 anyhow = "1.0"
 eframe = { version = "0.31.1", features = ["persistence"] }
 egui = "0.31.1"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
+rfd = "0.15"
 serde = { version = "1.0", features = ["derive"] }
 wry = "0.57"
 winit = "0.30"

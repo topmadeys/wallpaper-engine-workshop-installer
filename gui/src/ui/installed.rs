@@ -1,0 +1,221 @@
+//! Installed tab - grid of wallpapers already present in myprojects.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use egui::{
+    Align, Button, CornerRadius, Frame, Label, Layout, Margin, RichText, Sense, Stroke, Ui, Vec2,
+};
+
+use crate::installed::{self, InstalledItem};
+use crate::theme::Palette;
+use crate::ui::widgets;
+
+pub enum InstalledAction {
+    OpenFolder(PathBuf),
+    OpenRoot,
+    Delete(PathBuf),
+    OpenWorkshop(String),
+    Refresh,
+}
+
+pub struct InstalledView<'a> {
+    pub items: &'a [InstalledItem],
+    pub previews: &'a mut HashMap<PathBuf, Option<egui::TextureHandle>>,
+    pub error: Option<&'a str>,
+    pub root: Option<&'a Path>,
+}
+
+pub fn show(ui: &mut Ui, view: InstalledView<'_>, palette: &Palette) -> Option<InstalledAction> {
+    let mut action = None;
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Installed wallpapers")
+                .size(15.0)
+                .strong()
+                .color(palette.text),
+        );
+        widgets::badge(ui, &view.items.len().to_string(), palette.accent);
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button("Refresh").clicked() {
+                action = Some(InstalledAction::Refresh);
+            }
+            if view.root.is_some() && ui.button("Open myprojects").clicked() {
+                action = Some(InstalledAction::OpenRoot);
+            }
+        });
+    });
+
+    if let Some(root) = view.root {
+        ui.label(
+            RichText::new(root.display().to_string())
+                .size(11.5)
+                .color(palette.muted),
+        );
+    }
+    ui.add_space(6.0);
+
+    if let Some(error) = view.error {
+        widgets::callout(
+            ui,
+            palette.error,
+            "Could not read myprojects",
+            error,
+            palette,
+        );
+        ui.add_space(8.0);
+    }
+
+    if view.items.is_empty() {
+        if view.error.is_none() {
+            widgets::empty_state(
+                ui,
+                palette,
+                "Nothing installed yet",
+                "Download a wallpaper from Queue or Browse. Installed folders appear here.",
+            );
+        }
+        return action;
+    }
+
+    egui::ScrollArea::vertical()
+        .id_salt("installed_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(12.0, 12.0);
+
+                for item in view.items {
+                    if let Some(item_action) = tile(ui, item, view.previews, palette) {
+                        action = Some(item_action);
+                    }
+                }
+            });
+        });
+
+    action
+}
+
+fn tile(
+    ui: &mut Ui,
+    item: &InstalledItem,
+    previews: &mut HashMap<PathBuf, Option<egui::TextureHandle>>,
+    palette: &Palette,
+) -> Option<InstalledAction> {
+    let mut action = None;
+    let tile_width = 184.0;
+
+    Frame::new()
+        .fill(palette.card)
+        .stroke(Stroke::new(1.0_f32, palette.border))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_width(tile_width);
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+
+                let texture = previews.entry(item.path.clone()).or_insert_with(|| {
+                    item.preview
+                        .as_deref()
+                        .and_then(|preview| installed::load_preview_texture(ui.ctx(), preview))
+                });
+
+                match texture {
+                    Some(texture) => {
+                        ui.add(
+                            egui::Image::new(&*texture)
+                                .fit_to_exact_size(Vec2::splat(tile_width))
+                                .corner_radius(12),
+                        );
+                    }
+                    None => {
+                        placeholder(ui, item, palette, tile_width);
+                    }
+                }
+
+                ui.add_space(7.0);
+                ui.add(
+                    Label::new(
+                        RichText::new(&item.title)
+                            .size(13.0)
+                            .strong()
+                            .color(palette.text),
+                    )
+                    .wrap(),
+                );
+
+                let subtitle = match &item.workshop_id {
+                    Some(id) => format!("#{id}"),
+                    None => "Local project".to_string(),
+                };
+                ui.label(RichText::new(subtitle).size(11.0).color(palette.muted));
+                ui.add_space(5.0);
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+
+                    if small_button(ui, "Open", palette).clicked() {
+                        action = Some(InstalledAction::OpenFolder(item.path.clone()));
+                    }
+
+                    if let Some(id) = &item.workshop_id {
+                        if small_button(ui, "Page", palette).clicked() {
+                            action = Some(InstalledAction::OpenWorkshop(id.clone()));
+                        }
+                    }
+
+                    if small_button(ui, "Delete", palette).clicked() {
+                        // The app asks for confirmation before removing anything.
+                        action = Some(InstalledAction::Delete(item.path.clone()));
+                    }
+                });
+            });
+        });
+
+    action
+}
+
+fn small_button(ui: &mut Ui, text: &str, palette: &Palette) -> egui::Response {
+    let color = if text == "Delete" {
+        palette.error
+    } else {
+        palette.text
+    };
+    let response = ui.add(
+        Button::new(RichText::new(text).size(11.0).color(color))
+            .fill(palette.input)
+            .stroke(Stroke::new(1.0_f32, palette.border))
+            .min_size(Vec2::new(54.0, 24.0)),
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn placeholder(ui: &mut Ui, item: &InstalledItem, palette: &Palette, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(12), palette.input);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(12),
+        Stroke::new(1.0_f32, palette.border),
+        egui::StrokeKind::Inside,
+    );
+
+    let initial = item
+        .title
+        .chars()
+        .find(|character| !character.is_whitespace())
+        .unwrap_or('W')
+        .to_uppercase()
+        .to_string();
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        initial,
+        egui::FontId::proportional(52.0),
+        palette.muted,
+    );
+}

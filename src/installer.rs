@@ -25,6 +25,19 @@ const FALLBACK_TITLE: &str = "Wallpaper";
 struct ProjectMetadata {
     #[serde(default)]
     title: Option<String>,
+    #[serde(default)]
+    preview: Option<String>,
+    #[serde(default)]
+    workshopid: Option<serde_json::Value>,
+}
+
+/// Metadata the GUI needs for an installed wallpaper card.
+#[derive(Debug, Clone, Default)]
+pub struct ProjectInfo {
+    pub title: Option<String>,
+    /// Preview path from project.json, relative to the project folder.
+    pub preview: Option<String>,
+    pub workshop_id: Option<String>,
 }
 
 /// Finds the downloaded wallpaper's `project.json`.
@@ -133,9 +146,8 @@ fn collect_project_jsons(directory: &Path, depth: usize, found: &mut Vec<PathBuf
     }
 }
 
-/// Reads the `title` field from project.json. A missing title is allowed and
-/// is converted to the fallback name by [`sanitize_title`].
-pub fn read_title(project_json: &Path) -> Result<Option<String>> {
+/// Reads the fields the GUI uses from project.json.
+pub fn read_project_info(project_json: &Path) -> Result<ProjectInfo> {
     // The file comes from downloaded workshop content, so never trust its size.
     const MAX_PROJECT_JSON_BYTES: u64 = 1024 * 1024;
 
@@ -162,7 +174,23 @@ pub fn read_title(project_json: &Path) -> Result<Option<String>> {
         )
     })?;
 
-    Ok(metadata.title)
+    let workshop_id = metadata.workshopid.and_then(|value| match value {
+        serde_json::Value::String(value) => Some(value),
+        serde_json::Value::Number(value) => Some(value.to_string()),
+        _ => None,
+    });
+
+    Ok(ProjectInfo {
+        title: metadata.title,
+        preview: metadata.preview,
+        workshop_id,
+    })
+}
+
+/// Reads the `title` field from project.json. A missing title is allowed and
+/// is converted to the fallback name by [`sanitize_title`].
+pub fn read_title(project_json: &Path) -> Result<Option<String>> {
+    Ok(read_project_info(project_json)?.title)
 }
 
 /// Produces a Windows-safe folder name from a wallpaper title.
@@ -522,6 +550,16 @@ mod tests {
 
         fs::write(&project_json, "{\"type\":\"video\"}").unwrap();
         assert_eq!(read_title(&project_json).unwrap(), None);
+
+        fs::write(
+            &project_json,
+            "{\"title\":\"Aurora\",\"preview\":\"preview.jpg\",\"workshopid\":123}",
+        )
+        .unwrap();
+        let info = read_project_info(&project_json).unwrap();
+        assert_eq!(info.title.as_deref(), Some("Aurora"));
+        assert_eq!(info.preview.as_deref(), Some("preview.jpg"));
+        assert_eq!(info.workshop_id.as_deref(), Some("123"));
 
         let _ = fs::remove_dir_all(&directory);
     }

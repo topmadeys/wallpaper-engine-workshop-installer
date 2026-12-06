@@ -24,7 +24,8 @@ pub enum SettingsAction {
     Reload,
     Revert,
     OpenConfig,
-    OpenPath(String),
+    PickDepot,
+    PickProjects,
 }
 
 pub fn show(ui: &mut Ui, view: SettingsView<'_>, palette: &Palette) -> Option<SettingsAction> {
@@ -81,17 +82,23 @@ pub fn show(ui: &mut Ui, view: SettingsView<'_>, palette: &Palette) -> Option<Se
                 widgets::path_verification_badge(ui, verified, "Verified", "Not found", palette);
             }
         });
-        let _ = ui.add(
-            TextEdit::singleline(&mut view.draft.depot_downloader_path)
-                .id(Id::new("settings_depot_path"))
-                .hint_text("DepotDownloaderMod/DepotDownloaderMod.exe")
-                .desired_width(f32::INFINITY),
-        );
-        if ui.button("Open containing folder").clicked() {
-            action = Some(SettingsAction::OpenPath(
-                view.draft.depot_downloader_path.clone(),
-            ));
-        }
+        ui.horizontal(|ui| {
+            let button_width = 108.0;
+            let width = (ui.available_width() - button_width - 8.0).max(160.0);
+            let _ = ui.add_sized(
+                [width, 30.0],
+                TextEdit::singleline(&mut view.draft.depot_downloader_path)
+                    .id(Id::new("settings_depot_path"))
+                    .hint_text("DepotDownloaderMod/DepotDownloaderMod.exe")
+                    .desired_width(f32::INFINITY),
+            );
+            if ui
+                .add_sized([button_width, 30.0], egui::Button::new("Select exe..."))
+                .clicked()
+            {
+                action = Some(SettingsAction::PickDepot);
+            }
+        });
 
         ui.add_space(10.0);
         let projects_verified = if view.draft.myprojects_path.trim().is_empty() {
@@ -121,15 +128,25 @@ pub fn show(ui: &mut Ui, view: SettingsView<'_>, palette: &Palette) -> Option<Se
                 );
             }
         });
-        let _ = ui.add(
-            TextEdit::singleline(&mut view.draft.myprojects_path)
-                .id(Id::new("settings_projects_path"))
-                .hint_text("D:/SteamLibrary/steamapps/common/wallpaper_engine/projects/myprojects")
-                .desired_width(f32::INFINITY),
-        );
-        if ui.button("Open folder").clicked() {
-            action = Some(SettingsAction::OpenPath(view.draft.myprojects_path.clone()));
-        }
+        ui.horizontal(|ui| {
+            let button_width = 124.0;
+            let width = (ui.available_width() - button_width - 8.0).max(160.0);
+            let _ = ui.add_sized(
+                [width, 30.0],
+                TextEdit::singleline(&mut view.draft.myprojects_path)
+                    .id(Id::new("settings_projects_path"))
+                    .hint_text(
+                        "<SteamLibrary>/steamapps/common/wallpaper_engine/projects/myprojects",
+                    )
+                    .desired_width(f32::INFINITY),
+            );
+            if ui
+                .add_sized([button_width, 30.0], egui::Button::new("Select folder..."))
+                .clicked()
+            {
+                action = Some(SettingsAction::PickProjects);
+            }
+        });
     });
 
     ui.add_space(10.0);

@@ -15,6 +15,10 @@ THIRD_PARTY.md                 Third-party licenses
 CREDITS.md                     Attribution
 ```
 
+No `config.toml` is included in the release. On first run the app creates
+one next to the EXE using the local folder you choose; it never contains another
+machine's paths.
+
 ## Requirements
 
 - Windows 10 or newer, 64-bit.
@@ -44,7 +48,8 @@ verifying that the file came from this project's Releases page.
 
 1. Start `wallpaper-workshop-gui.exe`.
 2. Click the **Settings** button in the top-right corner of the header.
-3. Set **DepotDownloaderMod executable** to:
+3. Set **DepotDownloaderMod executable** with **Select exe...**, or leave the
+   prefilled value:
 
    ```text
    DepotDownloaderMod/DepotDownloaderMod.exe
@@ -54,7 +59,8 @@ verifying that the file came from this project's Releases page.
    which is the same folder as the EXE on a fresh install. A green check means
    the file was found.
 
-4. Set **Wallpaper Engine myprojects folder**. In Steam:
+4. Set **Wallpaper Engine myprojects folder** with **Select folder...**. In
+   Steam:
 
    **Library -> Wallpaper Engine -> gear icon -> Manage -> Browse local files**
 
@@ -67,7 +73,7 @@ verifying that the file came from this project's Releases page.
    Example:
 
    ```text
-   D:/SteamLibrary/steamapps/common/wallpaper_engine/projects/myprojects
+   <SteamLibrary>/steamapps/common/wallpaper_engine/projects/myprojects
    ```
 
 5. Click **Test configuration**, then **Save settings**.
@@ -115,6 +121,9 @@ code prompt. Codes expire quickly, so enter them as soon as the dialog opens.
 2. Open Wallpaper Engine. The wallpaper appears under **Installed** or
    **Local files**; if it does not, click the refresh button.
 3. Apply it as usual.
+4. The app's **Installed** tab lists everything in `myprojects` as preview
+   tiles. Each tile has **Open**, **Page**, and **Delete**; Delete asks for
+   confirmation first.
 
 Files are installed as:
 

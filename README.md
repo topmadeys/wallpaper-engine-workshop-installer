@@ -76,7 +76,8 @@ a quick Light/Dark toggle.
 ## Using the GUI
 
 1. Make sure **Settings** points at `DepotDownloaderMod.exe` and Wallpaper
-   Engine's `myprojects` folder.
+   Engine's `myprojects` folder. Use **Select exe...** and **Select folder...**
+   to pick each path with the Windows dialog instead of typing it.
 2. Paste a Workshop link or numeric ID, or drag a link, URL shortcut, or text
    file anywhere onto the window. Multiple links/IDs can be pasted at once (up
    to 50).
@@ -86,6 +87,9 @@ a quick Light/Dark toggle.
    auto-scroll.
 5. **History** records successful and failed installs. Search by title, ID, or
    error text, filter by status, retry, or open the installed folder.
+6. **Installed** scans `myprojects` and shows every wallpaper as a rounded tile
+   with its preview and title. Open the folder, open the Workshop page, refresh
+   the list, or delete a wallpaper after a confirmation dialog.
 
 Settings edits the same `config.toml` as the CLI. Paths must exist before saving;
 saving validates both paths, including a write test on the `myprojects` folder.
@@ -153,7 +157,7 @@ contains `config.toml`.
 depot_downloader_path = "DepotDownloaderMod/DepotDownloaderMod.exe"
 
 # Wallpaper Engine's user project directory.
-myprojects_path = "D:/SteamLibrary/steamapps/common/wallpaper_engine/projects/myprojects"
+myprojects_path = "<SteamLibrary>/steamapps/common/wallpaper_engine/projects/myprojects"
 
 # Optional Steam credentials. Leave commented out to be prompted by the CLI.
 # username = "your_steam_username"
@@ -221,6 +225,7 @@ it never writes passwords to the activity log.
 │  └─ src/
 │     ├─ main.rs              # eframe entry point; also hosts --workshop-browser
 │     ├─ browser.rs           # Embedded WebView2 Workshop browser (child process)
+│     ├─ installed.rs         # myprojects scan and preview thumbnails
 │     ├─ app.rs               # App state, queue orchestration, persistence
 │     ├─ bridge.rs            # Download worker thread, events, cancellation
 │     ├─ single_instance.rs   # One GUI instance; second launch focuses it

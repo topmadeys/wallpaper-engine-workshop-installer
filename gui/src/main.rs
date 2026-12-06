@@ -7,6 +7,7 @@ mod app;
 mod bridge;
 mod browser;
 mod errors;
+mod installed;
 mod model;
 mod single_instance;
 mod theme;

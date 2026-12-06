@@ -37,6 +37,9 @@ jobs:
           Copy-Item target/release/wallpaper-workshop-gui.exe dist/
           Copy-Item DepotDownloaderMod dist/DepotDownloaderMod -Recurse
           Copy-Item README.md, INSTALL.md, LICENSE, THIRD_PARTY.md, CREDITS.md dist/
+          if (Test-Path dist/config.toml) {
+            throw "config.toml must not be packaged; it can contain local paths and credentials"
+          }
           Compress-Archive -Path dist/* -DestinationPath "wallpaper-workshop-${{ github.ref_name }}.zip"
 
       - name: Publish

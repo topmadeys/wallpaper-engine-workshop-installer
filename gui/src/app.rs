@@ -17,13 +17,17 @@ use wallpaper_workshop_installer::workshop;
 
 use crate::bridge::{Bridge, BridgeEvent, JobOutcome, JobRequest};
 use crate::errors::friendly_anyhow;
+use crate::installed::{self, InstalledItem};
 use crate::model::{
     now_unix_seconds, single_line, truncate_chars, FailureKind, FriendlyError, HistoryEntry,
     HistoryFilter, LogEntry, LogLevel, PersistedState, QueueItem, QueueStatus, SettingsDraft, Tab,
     TestState, ThemeMode, ThemePreference, Toast, ToastAction, ToastKind,
 };
 use crate::theme::{self, Palette};
-use crate::ui::{browse, drag_overlay, header, history, logs, queue, settings, toasts, widgets};
+use crate::ui::{
+    browse, drag_overlay, header, history, installed as installed_tab, logs, queue, settings,
+    toasts, widgets,
+};
 use crate::workshop_browser::{self, BrowserHandle};
 
 struct SteamGuardPrompt {
@@ -38,6 +42,12 @@ pub struct App {
     bridge_error: Option<String>,
     browser: Option<BrowserHandle>,
     browser_pending_ids: Vec<String>,
+    installed_items: Vec<InstalledItem>,
+    installed_previews: HashMap<PathBuf, Option<egui::TextureHandle>>,
+    installed_root: Option<PathBuf>,
+    installed_loaded_for: Option<PathBuf>,
+    installed_error: Option<String>,
+    installed_delete_confirm: Option<PathBuf>,
     logo: egui::TextureHandle,
     config_path: PathBuf,
     config: Option<AppConfig>,
@@ -117,6 +127,12 @@ impl App {
             bridge_error,
             browser: None,
             browser_pending_ids: Vec::new(),
+            installed_items: Vec::new(),
+            installed_previews: HashMap::new(),
+            installed_root: None,
+            installed_loaded_for: None,
+            installed_error: None,
+            installed_delete_confirm: None,
             logo,
             config_path,
             config: loaded.resolved,
@@ -216,6 +232,7 @@ impl App {
 
         theme::apply(&cc.egui_ctx, app.theme);
         app.applied_theme = Some(app.theme);
+        app.refresh_installed();
 
         app
     }
@@ -1115,7 +1132,8 @@ impl App {
                 self.push_log(LogLevel::Info, "Settings", "Reverted unsaved changes.");
             }
             settings::SettingsAction::OpenConfig => self.open_config_file(),
-            settings::SettingsAction::OpenPath(path) => self.open_configured_path(&path),
+            settings::SettingsAction::PickDepot => self.pick_depot_executable(),
+            settings::SettingsAction::PickProjects => self.pick_myprojects_folder(),
         }
     }
 
@@ -1362,30 +1380,234 @@ impl App {
         }
     }
 
-    fn open_configured_path(&mut self, configured: &str) {
-        let configured = configured.trim();
-        if configured.is_empty() {
-            let error = FriendlyError::new(
-                FailureKind::Settings,
-                "No path configured",
-                "This path field is empty. Enter a path or choose another action.",
-                None,
-            );
-            self.show_error_toast(&error, Some(ToastAction::OpenSettings));
+    fn pick_depot_executable(&mut self) {
+        let base = self.config_path.parent().unwrap_or_else(|| Path::new("."));
+        let current = config::resolve_path(base, &self.settings.depot_downloader_path);
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Select DepotDownloaderMod.exe")
+            .add_filter("Executable", &["exe"]);
+        if let Some(directory) = current.parent().filter(|path| path.is_dir()) {
+            dialog = dialog.set_directory(directory);
+        } else if base.is_dir() {
+            dialog = dialog.set_directory(base);
+        }
+
+        if let Some(path) = dialog.pick_file() {
+            self.settings.depot_downloader_path = path.display().to_string();
+        }
+    }
+
+    fn pick_myprojects_folder(&mut self) {
+        let base = self.config_path.parent().unwrap_or_else(|| Path::new("."));
+        let current = config::resolve_path(base, &self.settings.myprojects_path);
+        let mut dialog =
+            rfd::FileDialog::new().set_title("Select Wallpaper Engine myprojects folder");
+        if current.is_dir() {
+            dialog = dialog.set_directory(&current);
+        } else if base.is_dir() {
+            dialog = dialog.set_directory(base);
+        }
+
+        if let Some(path) = dialog.pick_folder() {
+            self.settings.myprojects_path = path.display().to_string();
+        }
+    }
+
+    fn refresh_installed(&mut self) {
+        let root = self
+            .config
+            .as_ref()
+            .map(|config| config.myprojects_path.clone())
+            .filter(|path| !path.as_os_str().is_empty());
+
+        self.installed_root = root.clone();
+        self.installed_previews.clear();
+        self.installed_items.clear();
+        self.installed_error = None;
+
+        match root {
+            Some(root) => match installed::scan(&root) {
+                Ok(items) => {
+                    self.installed_items = items;
+                }
+                Err(error) => {
+                    self.installed_error = Some(error);
+                }
+            },
+            None => {
+                self.installed_error =
+                    Some("Set the myprojects folder in Settings first.".to_string());
+            }
+        }
+
+        self.installed_loaded_for = self.installed_root.clone();
+    }
+
+    fn ensure_installed_loaded(&mut self) {
+        let root = self
+            .config
+            .as_ref()
+            .map(|config| config.myprojects_path.clone())
+            .filter(|path| !path.as_os_str().is_empty());
+        if self.installed_loaded_for != root || (root.is_none() && self.installed_error.is_none()) {
+            self.refresh_installed();
+        }
+    }
+
+    fn draw_installed(&mut self, ui: &mut egui::Ui, context: &egui::Context, palette: &Palette) {
+        self.ensure_installed_loaded();
+        let root = self.installed_root.clone();
+        let error = self.installed_error.clone();
+        let view = installed_tab::InstalledView {
+            items: &self.installed_items,
+            previews: &mut self.installed_previews,
+            error: error.as_deref(),
+            root: root.as_deref(),
+        };
+        if let Some(action) = installed_tab::show(ui, view, palette) {
+            self.handle_installed_action(context, action);
+        }
+    }
+
+    fn handle_installed_action(
+        &mut self,
+        _context: &egui::Context,
+        action: installed_tab::InstalledAction,
+    ) {
+        match action {
+            installed_tab::InstalledAction::OpenFolder(path) => self.open_folder(&path),
+            installed_tab::InstalledAction::OpenRoot => {
+                if let Some(root) = self.installed_root.clone() {
+                    self.open_folder(&root);
+                }
+            }
+            installed_tab::InstalledAction::Delete(path) => {
+                self.installed_delete_confirm = Some(path);
+            }
+            installed_tab::InstalledAction::OpenWorkshop(id) => self.open_workshop_page(&id),
+            installed_tab::InstalledAction::Refresh => self.refresh_installed(),
+        }
+    }
+
+    fn draw_installed_delete_confirm(&mut self, context: &egui::Context, palette: &Palette) {
+        let Some(path) = self.installed_delete_confirm.clone() else {
+            return;
+        };
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("Delete wallpaper")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(context, |ui| {
+                ui.set_width(340.0);
+                ui.label(
+                    RichText::new("Delete this folder from myprojects?")
+                        .strong()
+                        .color(palette.text),
+                );
+                ui.add_space(4.0);
+                ui.label(RichText::new(&name).size(12.5).color(palette.text));
+                ui.label(
+                    RichText::new(path.display().to_string())
+                        .size(11.0)
+                        .color(palette.muted),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let delete = ui.add(
+                        Button::new(
+                            RichText::new("Delete folder")
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(palette.error)
+                        .stroke(Stroke::NONE),
+                    );
+                    if delete.clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if confirm {
+            self.installed_delete_confirm = None;
+            self.delete_installed_item(&path);
+        } else if cancel {
+            self.installed_delete_confirm = None;
+        }
+    }
+
+    fn delete_installed_item(&mut self, path: &Path) {
+        let Some(root) = self.installed_root.clone() else {
+            self.installed_delete_error("No myprojects folder is configured.".to_string());
+            return;
+        };
+        if path.parent() != Some(root.as_path()) || !path.is_dir() {
+            self.installed_delete_error(format!(
+                "`{}` is not a direct wallpaper folder inside myprojects.",
+                path.display()
+            ));
             return;
         }
 
-        let base = self.config_path.parent().unwrap_or_else(|| Path::new("."));
-        let path = config::resolve_path(base, configured);
-
-        if path.is_file() {
-            match path.parent() {
-                Some(parent) => self.open_folder(parent),
-                None => self.folder_error(format!("`{}` has no parent folder.", path.display())),
+        match fs::remove_dir_all(path) {
+            Ok(()) => {
+                self.installed_items.retain(|item| item.path != path);
+                self.installed_previews.remove(path);
+                for entry in &mut self.history {
+                    if entry.target.as_deref() == Some(path) {
+                        entry.installed = false;
+                        entry.message = Some("Deleted from the Installed tab".to_string());
+                    }
+                }
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.push_log(
+                    LogLevel::Success,
+                    "Installed",
+                    format!("Deleted `{}`", path.display()),
+                );
+                self.push_toast(
+                    ToastKind::Success,
+                    "Wallpaper deleted",
+                    format!("Removed `{name}` from myprojects."),
+                    None,
+                );
+                self.refresh_installed();
             }
-        } else {
-            self.open_folder(&path);
+            Err(error) => {
+                self.installed_delete_error(format!(
+                    "Could not delete `{}`: {error}. Close Wallpaper Engine and try again.",
+                    path.display()
+                ));
+            }
         }
+    }
+
+    fn installed_delete_error(&mut self, detail: String) {
+        let error = FriendlyError::new(
+            FailureKind::Disk,
+            "Could not delete wallpaper",
+            detail,
+            Some("Close Wallpaper Engine if the folder is in use.".to_string()),
+        );
+        self.push_log(
+            LogLevel::Error,
+            "Installed",
+            format!("{}: {}", error.title, single_line(&error.detail)),
+        );
+        self.show_error_toast(&error, None);
     }
 
     fn open_folder(&mut self, path: &Path) {
@@ -1515,6 +1737,7 @@ impl App {
                     Tab::Queue => self.draw_queue(ui, context, &palette),
                     Tab::History => self.draw_history(ui, context, &palette),
                     Tab::Browse => self.draw_browse(ui, &palette),
+                    Tab::Installed => self.draw_installed(ui, context, &palette),
                     Tab::Settings => self.draw_settings(ui, &palette),
                 }
             });
@@ -1525,6 +1748,7 @@ impl App {
         }
 
         self.draw_steam_guard(context, &palette);
+        self.draw_installed_delete_confirm(context, &palette);
 
         if self.drag_hover {
             drag_overlay::show(context, &palette);
@@ -1586,6 +1810,22 @@ impl App {
                         palette,
                     ) {
                         self.tab = Tab::Browse;
+                    }
+
+                    let installed_badge = if self.installed_items.is_empty() {
+                        None
+                    } else {
+                        Some(self.installed_items.len().to_string())
+                    };
+                    if widgets::tab_button(
+                        ui,
+                        self.tab == Tab::Installed,
+                        Tab::Installed.label(),
+                        installed_badge.as_deref(),
+                        palette,
+                    ) {
+                        self.tab = Tab::Installed;
+                        self.refresh_installed();
                     }
                 });
 
@@ -2207,7 +2447,7 @@ mod tests {
                     phase: "Cancelled".to_string(),
                     error: None,
                     target: Some(PathBuf::from(
-                        "D:/SteamLibrary/steamapps/common/wallpaper_engine/projects/myprojects/555555555",
+                        "D:/Games/SteamLibrary/steamapps/common/wallpaper_engine/projects/myprojects/555555555",
                     )),
                     added_at: 1_794_400_000,
                     finished_at: Some(1_794_400_100),
@@ -2238,7 +2478,7 @@ mod tests {
                     workshop_id: "123456789".to_string(),
                     title: "Neon City Loop".to_string(),
                     target: Some(PathBuf::from(
-                        "D:/SteamLibrary/steamapps/common/wallpaper_engine/projects/myprojects/123456789",
+                        "D:/Games/SteamLibrary/steamapps/common/wallpaper_engine/projects/myprojects/123456789",
                     )),
                     installed: true,
                     finished_at: 1_794_400_000,

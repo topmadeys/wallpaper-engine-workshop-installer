@@ -130,7 +130,7 @@ impl ConfigFile {
         template.push_str(
             "\n# Wallpaper Engine's user project directory. Each wallpaper is installed as a\n\
              # sub-folder containing project.json. Set this to your own path, for example:\n\
-             # myprojects_path = \"D:/SteamLibrary/steamapps/common/wallpaper_engine/projects/myprojects\"\n",
+             # myprojects_path = \"<SteamLibrary>/steamapps/common/wallpaper_engine/projects/myprojects\"\n",
         );
         template.push_str(&format!(
             "myprojects_path = {}\n",
@@ -594,8 +594,11 @@ mod tests {
     fn keeps_absolute_paths() {
         let base = Path::new("C:/ignored");
         assert_eq!(
-            resolve_path(base, "D:/SteamLibrary/steamapps/common/wallpaper_engine"),
-            PathBuf::from("D:/SteamLibrary/steamapps/common/wallpaper_engine")
+            resolve_path(
+                base,
+                "D:/Games/SteamLibrary/steamapps/common/wallpaper_engine"
+            ),
+            PathBuf::from("D:/Games/SteamLibrary/steamapps/common/wallpaper_engine")
         );
     }
 

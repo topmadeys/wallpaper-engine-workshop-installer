@@ -22,10 +22,42 @@ const WORKSHOP_URL: &str =
 
 /// Steam's cookie banner sits over the page and its buttons are hard to hit in
 /// the embedded webview. Reject optional cookies as soon as the banner shows.
+///
+/// The banner text is localized, so the script finds it by the stable
+/// `cookiepreferences` link instead of English button labels, then clicks the
+/// last button (Reject All in every Steam locale).
 const DISMISS_COOKIES_JS: &str = r#"
 (function () {
+    function cookieDialog() {
+        var link = document.querySelector('a[href*="cookiepreferences"]');
+        if (link) {
+            var dialog = link.closest('dialog');
+            if (dialog) return dialog;
+        }
+
+        var dialogs = document.querySelectorAll('dialog');
+        for (var i = 0; i < dialogs.length; i++) {
+            var text = (dialogs[i].textContent || '').toLowerCase();
+            if (text.indexOf('cookie') >= 0 && dialogs[i].querySelector('button')) {
+                return dialogs[i];
+            }
+        }
+        return null;
+    }
+
     function dismiss() {
-        var nodes = document.querySelectorAll('button, a, [role="button"]');
+        var dialog = cookieDialog();
+        if (dialog) {
+            var buttons = dialog.querySelectorAll('button');
+            if (buttons.length > 0) {
+                buttons[buttons.length - 1].click();
+            }
+            try { dialog.close(); } catch (error) {}
+            dialog.style.display = 'none';
+            return true;
+        }
+
+        var nodes = document.querySelectorAll('button, [role="button"]');
         for (var i = 0; i < nodes.length; i++) {
             var text = (nodes[i].textContent || '').trim().toLowerCase();
             if (text === 'reject all' || text === 'accept all') {
@@ -35,12 +67,13 @@ const DISMISS_COOKIES_JS: &str = r#"
         }
         return false;
     }
+
     if (dismiss()) return;
     var tries = 0;
     var timer = setInterval(function () {
         tries += 1;
-        if (dismiss() || tries > 40) clearInterval(timer);
-    }, 500);
+        if (dismiss() || tries > 150) clearInterval(timer);
+    }, 400);
 })();
 "#;
 

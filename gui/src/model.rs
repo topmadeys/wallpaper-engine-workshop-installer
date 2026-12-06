@@ -76,6 +76,7 @@ pub enum Tab {
     Queue,
     History,
     Browse,
+    Installed,
     Settings,
 }
 
@@ -85,6 +86,7 @@ impl Tab {
             Self::Queue => "Queue",
             Self::History => "History",
             Self::Browse => "Browse",
+            Self::Installed => "Installed",
             Self::Settings => "Settings",
         }
     }
