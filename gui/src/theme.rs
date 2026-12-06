@@ -144,6 +144,46 @@ pub fn apply(context: &egui::Context, mode: ThemeMode) {
     context.set_style(style);
 }
 
+/// Adds Windows system fonts after egui's bundled ones. The bundled fonts
+/// have no glyph for arrows or most symbols, so workshop titles, item names,
+/// and downloader output showed as empty boxes.
+pub fn install_fonts(context: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let candidates = [
+        (
+            "segoe-ui",
+            "C:\\Windows\\Fonts\\segoeui.ttf",
+            egui::FontFamily::Proportional,
+        ),
+        (
+            "segoe-symbol",
+            "C:\\Windows\\Fonts\\seguisym.ttf",
+            egui::FontFamily::Proportional,
+        ),
+        (
+            "consolas",
+            "C:\\Windows\\Fonts\\consola.ttf",
+            egui::FontFamily::Monospace,
+        ),
+    ];
+
+    for (name, path, family) in candidates {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        fonts
+            .font_data
+            .insert(name.to_owned(), egui::FontData::from_owned(bytes).into());
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .push(name.to_owned());
+    }
+
+    context.set_fonts(fonts);
+}
+
 pub fn status_color(status: QueueStatus, palette: &Palette) -> Color32 {
     match status {
         QueueStatus::Queued => palette.muted,

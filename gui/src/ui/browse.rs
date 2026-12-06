@@ -1,4 +1,4 @@
-//! Browse tab — Workshop browser control panel inside the egui app.
+//! Browse tab - Workshop browser control panel inside the egui app.
 
 use egui::{Align, Button, Color32, Frame, Layout, Margin, RichText, Stroke, Vec2};
 
@@ -48,7 +48,7 @@ pub fn show(ui: &mut egui::Ui, view: BrowseView<'_>, palette: &Palette) -> Optio
         ui.label(
             RichText::new(
                 "Opens the Steam Workshop for Wallpaper Engine inside a \
-                 WebView2 window. Click any wallpaper to queue it instantly — \
+                 WebView2 window. Click any wallpaper to queue it instantly - \
                  no copy-paste needed.",
             )
             .size(11.5)
@@ -160,7 +160,7 @@ pub fn show(ui: &mut egui::Ui, view: BrowseView<'_>, palette: &Palette) -> Optio
                     "1. Click \"Open Workshop Browser\" above.",
                     "2. Browse or search for a wallpaper in the new window.",
                     "3. Click any wallpaper's title or thumbnail.",
-                    "4. The ID appears here automatically — click Install.",
+                    "4. The ID appears here automatically - click Install.",
                     "5. Download starts in the Queue tab.",
                 ] {
                     ui.label(RichText::new(step).size(11.5).color(palette.muted));

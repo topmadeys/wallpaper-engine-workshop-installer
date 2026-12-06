@@ -94,6 +94,7 @@ impl App {
             cc.egui_ctx.clone(),
             Arc::clone(&focus_requested),
         );
+        crate::theme::install_fonts(&cc.egui_ctx);
 
         let persisted: PersistedState = cc
             .storage
@@ -573,7 +574,7 @@ impl App {
             .find(|item| item.job_id == job_id && item.status.is_cancelable())
         {
             item.status = QueueStatus::Cancelling;
-            item.phase = "Stopping download…".to_string();
+            item.phase = "Stopping download...".to_string();
             cancelled_id = Some(item.workshop_id.clone());
         }
 
@@ -784,7 +785,7 @@ impl App {
                 } => {
                     if let Some(item) = self.queue.iter_mut().find(|item| item.job_id == job_id) {
                         if item.status == QueueStatus::Cancelling && status.is_active() {
-                            item.phase = "Stopping download…".to_string();
+                            item.phase = "Stopping download...".to_string();
                         } else {
                             item.status = status;
                             item.phase = detail;
@@ -864,7 +865,7 @@ impl App {
             self.push_log(
                 LogLevel::Info,
                 "App",
-                "Stopping active downloads before closing…",
+                "Stopping active downloads before closing...",
             );
             return;
         }
@@ -893,7 +894,7 @@ impl App {
         for item in &mut self.queue {
             if item.status.is_active() {
                 item.status = QueueStatus::Cancelling;
-                item.phase = "Stopping before exit…".to_string();
+                item.phase = "Stopping before exit...".to_string();
             }
         }
     }
@@ -964,7 +965,7 @@ impl App {
                     self.push_log(
                         LogLevel::Info,
                         "Browser",
-                        "Closing Workshop browser window…",
+                        "Closing Workshop browser window...",
                     );
                 }
             }
@@ -1585,20 +1586,6 @@ impl App {
                     ) {
                         self.tab = Tab::Browse;
                     }
-
-                    let settings_has_warning = self.config_error.is_some();
-                    let unsaved = !self.settings.matches(&self.saved_settings);
-                    let settings_badge = if unsaved { Some("unsaved") } else { None };
-                    if widgets::tab_button(
-                        ui,
-                        self.tab == Tab::Settings,
-                        Tab::Settings.label(),
-                        settings_badge,
-                        settings_has_warning,
-                        palette,
-                    ) {
-                        self.tab = Tab::Settings;
-                    }
                 });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1710,7 +1697,7 @@ impl App {
                     [input_width, 32.0],
                     TextEdit::singleline(&mut self.url_input)
                         .id(Id::new("workshop_input"))
-                        .hint_text("https://steamcommunity.com/sharedfiles/filedetails/?id=…"),
+                        .hint_text("https://steamcommunity.com/sharedfiles/filedetails/?id=..."),
                 );
                 if response.changed() {
                     self.input_error = None;

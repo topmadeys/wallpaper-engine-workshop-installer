@@ -186,7 +186,7 @@ impl QueueItem {
 
     pub fn progress_text(&self) -> String {
         if self.status == QueueStatus::Queued {
-            "—".to_string()
+            "-".to_string()
         } else {
             format!("{:.0}%", (self.shown_progress * 100.0).clamp(0.0, 100.0))
         }
@@ -394,7 +394,7 @@ pub fn truncate_chars(value: &str, limit: usize) -> String {
     }
 
     let mut truncated: String = value.chars().take(limit.saturating_sub(1)).collect();
-    truncated.push('…');
+    truncated.push_str("...");
     truncated
 }
 
@@ -404,5 +404,5 @@ pub fn single_line(value: &str) -> String {
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
-        .join(" · ")
+        .join(" - ")
 }

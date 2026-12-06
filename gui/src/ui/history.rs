@@ -173,7 +173,7 @@ pub fn show(ui: &mut Ui, view: HistoryView<'_>, palette: &Palette) -> Option<His
                         }
 
                         ui.label(
-                            RichText::new(format!("· {}", relative_time(entry.finished_at)))
+                            RichText::new(format!("- {}", relative_time(entry.finished_at)))
                                 .size(11.0)
                                 .color(palette.muted),
                         );

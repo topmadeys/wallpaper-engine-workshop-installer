@@ -66,14 +66,14 @@ pub fn show(ui: &mut Ui, items: &[QueueItem], palette: &Palette, time: f32) -> O
                         }
 
                         ui.label(
-                            RichText::new(format!("· added {}", relative_time(item.added_at)))
+                            RichText::new(format!("- added {}", relative_time(item.added_at)))
                                 .size(11.0)
                                 .color(palette.muted),
                         );
 
                         if item.attempts > 1 {
                             ui.label(
-                                RichText::new(format!("· attempt {}", item.attempts))
+                                RichText::new(format!("- attempt {}", item.attempts))
                                     .size(11.0)
                                     .color(palette.muted),
                             );
@@ -85,7 +85,7 @@ pub fn show(ui: &mut Ui, items: &[QueueItem], palette: &Palette, time: f32) -> O
                                 .unwrap_or_else(|| target.display().to_string());
                             let _ = ui
                                 .label(
-                                    RichText::new(format!("· folder: {folder}"))
+                                    RichText::new(format!("- folder: {folder}"))
                                         .size(11.0)
                                         .color(palette.muted),
                                 )
@@ -149,14 +149,14 @@ pub fn show(ui: &mut Ui, items: &[QueueItem], palette: &Palette, time: f32) -> O
                     }
                     QueueStatus::Cancelling => {
                         ui.label(
-                            RichText::new("Stopping the download…")
+                            RichText::new("Stopping the download...")
                                 .size(12.0)
                                 .color(palette.warning),
                         );
                     }
                     QueueStatus::Inspecting | QueueStatus::Installing => {
                         ui.label(
-                            RichText::new("Finishing installation…")
+                            RichText::new("Finishing installation...")
                                 .size(12.0)
                                 .color(palette.muted),
                         );

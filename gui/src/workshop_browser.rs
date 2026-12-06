@@ -1,4 +1,4 @@
-//! Workshop browser — WebView2 window that intercepts Workshop item URLs
+//! Workshop browser - WebView2 window that intercepts Workshop item URLs
 //! and forwards the extracted IDs back to the egui app.
 //!
 //! The browser runs on its own OS thread with its own winit event loop.
@@ -119,7 +119,7 @@ impl ApplicationHandler for BrowserApp {
         }
 
         let attrs = WindowAttributes::default()
-            .with_title("Workshop Browser — Wallpaper Engine")
+            .with_title("Workshop Browser - Wallpaper Engine")
             .with_inner_size(winit::dpi::LogicalSize::new(1_100u32, 760u32))
             .with_min_inner_size(winit::dpi::LogicalSize::new(640u32, 480u32));
 
