@@ -69,8 +69,11 @@ impl ApplicationHandler<()> for BrowserApp {
         };
 
         // Keep WebView2's profile out of the install folder.
-        let data_dir = std::env::var_os("LOCALAPPDATA")
-            .map(|base| std::path::PathBuf::from(base).join("wallpaper-workshop").join("WebView2"));
+        let data_dir = std::env::var_os("LOCALAPPDATA").map(|base| {
+            std::path::PathBuf::from(base)
+                .join("wallpaper-workshop")
+                .join("WebView2")
+        });
         if let Some(dir) = &data_dir {
             let _ = std::fs::create_dir_all(dir);
         }
