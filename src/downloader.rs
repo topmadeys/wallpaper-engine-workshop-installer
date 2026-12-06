@@ -45,7 +45,8 @@ pub trait DownloadObserver: Send + Sync {
 #[derive(Clone)]
 pub struct DownloadOptions {
     /// Inherit stdin so the CLI can answer DepotDownloader's password and
-    /// Steam Guard prompts. The GUI disables this because it has no console.
+    /// Steam Guard prompts. The GUI disables this and pipes the password and
+    /// code lines through `stdin_lines` instead.
     pub interactive_stdin: bool,
     /// Echo lines to the process console. The CLI wants this; the GUI does not.
     pub echo_output: bool,
@@ -423,13 +424,14 @@ impl Downloader {
 
         if steam_guard {
             message.push_str(
-                "\nSteam Guard was requested. Use the CLI to answer the interactive Steam Guard \
-                 prompt, or use an account that does not require it.",
+                "\nSteam Guard was requested. Install the item again and enter the new code in \
+                 the GUI dialog (or the CLI prompt). Codes expire quickly.",
             );
         } else if !options.interactive_stdin {
             message.push_str(
-                "\nThe GUI cannot answer DepotDownloader's interactive prompts. If Steam Guard is \
-                 enabled, use a password/account that can sign in without a code, or use the CLI.",
+                "\nThe GUI pipes the configured password and Steam Guard codes through stdin; \
+                 without a password it cannot answer either prompt. Set a username and password \
+                 in Settings, or use the CLI.",
             );
         }
 

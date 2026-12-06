@@ -223,8 +223,9 @@ pub fn show(ui: &mut Ui, view: SettingsView<'_>, palette: &Palette) -> Option<Se
 
         ui.label(
             RichText::new(
-                "The GUI cannot answer Steam Guard prompts. If the account requires a code, use \
-                 the CLI for that download or choose an account that can sign in without one.",
+                "If Steam asks for a code, the GUI opens a Steam Guard dialog during the \
+                 download. Set both a username and password; without a password it cannot \
+                 answer the login prompt.",
             )
             .size(11.5)
             .color(palette.muted),

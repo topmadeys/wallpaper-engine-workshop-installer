@@ -3,6 +3,8 @@
 Download Steam Workshop wallpapers with **DepotDownloaderMod** and install them
 into **Wallpaper Engine**'s `projects/myprojects` folder.
 
+New to the project? [INSTALL.md](INSTALL.md) walks through the prebuilt release.
+
 The project ships two programs that share one backend and one `config.toml`:
 
 | Binary | Purpose |
@@ -19,7 +21,8 @@ error mapping, and installation behave the same way.
 - Windows 10 or newer.
 - Rust 1.81 or newer (for building from source).
 - [DepotDownloaderMod](https://github.com/SteamAutoCracks/DepotDownloaderMod)
-  (`DepotDownloaderMod.exe`).
+  (`DepotDownloaderMod.exe`). Included in the release package; source builds
+  need their own copy.
 - Wallpaper Engine installed through Steam.
 - A Steam account that owns Wallpaper Engine. Its workshop depots are part of a
   paid app, so anonymous sessions are normally rejected with `AccessDenied`.
@@ -179,7 +182,7 @@ Downloads are processed one at a time.
 | Symptom | What to check |
 | --- | --- |
 | `AccessDenied` or depot errors | Sign in with an account that owns Wallpaper Engine. |
-| Steam Guard prompt / login failure | The GUI pipes the configured password, but it cannot answer Steam Guard prompts. Use the CLI for that account, or choose an account that can sign in without a prompt. |
+| Steam Guard prompt / login failure | The GUI opens a code dialog during the download. Confirm a username and password are set in Settings, then install the item again for a fresh code. |
 | "Could not open folder" | The configured or recorded path no longer exists. Fix it in Settings or History. |
 | Settings will not save | Both configured paths must exist and point at the downloader executable and `myprojects` directory. |
 | Wrong `config.toml` used | Start the program from the folder containing the intended file, or use `--config <PATH>` with the CLI. |
@@ -238,10 +241,11 @@ cargo build --release --workspace
 ```
 
 GitHub Actions runs the same four commands on every push and pull request.
-Pushing a `v*` tag builds a release zip with the single GUI executable and the
-license files. The Workshop browser is embedded in that same executable. Put
-`DepotDownloaderMod.exe` and its files in a `DepotDownloaderMod` folder next to
-the executable, or point `depot_downloader_path` at an existing copy.
+Pushing a `v*` tag builds a release zip with the single GUI executable,
+`DepotDownloaderMod/` and the license files. The Workshop browser is embedded in
+the executable, and the bundled downloader sits next to it where first-run
+configuration finds it automatically. You can also point `depot_downloader_path`
+at an existing copy.
 
 ## Credits
 

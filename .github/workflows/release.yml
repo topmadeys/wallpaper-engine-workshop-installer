@@ -18,14 +18,25 @@ jobs:
       - name: Build
         run: cargo build --release --workspace
 
+      - name: Bundle DepotDownloaderMod
+        shell: pwsh
+        env:
+          DDM_VERSION: DepotDownloaderMod_3.4.0.2
+        run: |
+          $url = "https://github.com/SteamAutoCracks/DepotDownloaderMod/releases/download/$env:DDM_VERSION/Release.rar"
+          Invoke-WebRequest -Uri $url -OutFile ddm.rar
+          New-Item -ItemType Directory ddm | Out-Null
+          tar -xf ddm.rar -C ddm
+          New-Item -ItemType Directory DepotDownloaderMod -Force | Out-Null
+          Copy-Item ddm/Release/net9.0/* DepotDownloaderMod/ -Force
+
       - name: Package
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item target/release/wallpaper-workshop-gui.exe dist/
-          # DepotDownloaderMod is not committed; users supply their own copy
-          # next to the executables. See README "Requirements".
-          Copy-Item README.md, LICENSE, THIRD_PARTY.md dist/
+          Copy-Item DepotDownloaderMod dist/DepotDownloaderMod -Recurse
+          Copy-Item README.md, INSTALL.md, LICENSE, THIRD_PARTY.md, CREDITS.md dist/
           Compress-Archive -Path dist/* -DestinationPath "wallpaper-workshop-${{ github.ref_name }}.zip"
 
       - name: Publish
