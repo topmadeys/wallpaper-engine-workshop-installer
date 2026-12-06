@@ -195,17 +195,24 @@ it never writes passwords to the activity log.
 
 ```text
 .
-├─ Cargo.toml                 # Workspace + CLI/library package
+├─ Cargo.toml                 # Workspace + shared library package
 ├─ config.toml                # Shared runtime configuration
+├─ assets/
+│  ├─ logo.png                # Window and taskbar icon source
+│  └─ logo.ico                # Multi-size icon embedded in the exes
 ├─ src/
 │  ├─ lib.rs                  # Shared backend modules
-│  ├─ main.rs                 # CLI binary
 │  ├─ config.rs               # Shared config read/save/template logic
 │  ├─ credentials.rs          # Windows Credential Manager password storage
 │  ├─ downloader.rs           # DepotDownloaderMod process + progress/errors
 │  ├─ installer.rs            # project.json discovery and installation
 │  ├─ local_steam.rs          # Local Steam library diagnostics
 │  └─ workshop.rs             # URL/ID parsing and validation
+├─ cli/
+│  ├─ Cargo.toml
+│  └─ src/
+│     ├─ main.rs              # CLI binary
+│     └─ logging.rs           # out.txt / err.txt run logs
 ├─ gui/
 │  ├─ Cargo.toml
 │  └─ src/

@@ -19,7 +19,7 @@ fn main() -> eframe::Result<()> {
     };
     let focus = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-    let icon = image::load_from_memory(include_bytes!("../../logo.png"))
+    let icon = image::load_from_memory(include_bytes!("../../assets/logo.png"))
         .ok()
         .map(|image| {
             let rgba = image.to_rgba8();

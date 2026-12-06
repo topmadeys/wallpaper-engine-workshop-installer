@@ -4309,6 +4309,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "wallpaper-workshop-cli"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "colored",
+ "embed-resource",
+ "wallpaper-workshop-installer",
+]
+
+[[package]]
 name = "wallpaper-workshop-gui"
 version = "1.0.0"
 dependencies = [
@@ -4329,7 +4339,6 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "colored",
- "embed-resource",
  "keyring",
  "regex",
  "serde",

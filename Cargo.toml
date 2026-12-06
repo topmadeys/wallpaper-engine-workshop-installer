@@ -10,17 +10,10 @@ license = "MIT"
 name = "wallpaper_workshop_installer"
 path = "src/lib.rs"
 
-[[bin]]
-name = "wallpaper-workshop-installer"
-path = "src/main.rs"
-
 [workspace]
-members = ["gui"]
-default-members = [".", "gui"]
+members = ["cli", "gui"]
+default-members = [".", "cli", "gui"]
 resolver = "2"
-
-[build-dependencies]
-embed-resource = "2.5"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
