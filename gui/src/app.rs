@@ -1,0 +1,2402 @@
+//! Main GUI application: state, event handling, and layout.
+
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use eframe::egui;
+use egui::{Align, Button, Color32, Frame, Id, Layout, Margin, RichText, Stroke, TextEdit, Vec2};
+use wallpaper_workshop_installer::config::{self, AppConfig, ConfigFile};
+use wallpaper_workshop_installer::credentials;
+use wallpaper_workshop_installer::workshop;
+
+use crate::bridge::{Bridge, BridgeEvent, JobOutcome, JobRequest};
+use crate::errors::friendly_anyhow;
+use crate::model::{
+    now_unix_seconds, single_line, truncate_chars, FailureKind, FriendlyError, HistoryEntry,
+    HistoryFilter, LogEntry, LogLevel, PersistedState, QueueItem, QueueStatus, SettingsDraft, Tab,
+    TestState, ThemeMode, ThemePreference, Toast, ToastAction, ToastKind,
+};
+use crate::theme::{self, Palette};
+use crate::ui::{browse, drag_overlay, header, history, logs, queue, settings, toasts, widgets};
+use crate::workshop_browser::{self, BrowserHandle};
+
+struct SteamGuardPrompt {
+    job_id: u64,
+    workshop_id: String,
+    code: String,
+    focused: bool,
+}
+
+pub struct App {
+    bridge: Bridge,
+    bridge_error: Option<String>,
+    browser: Option<BrowserHandle>,
+    browser_pending_ids: Vec<String>,
+    config_path: PathBuf,
+    config: Option<AppConfig>,
+    config_file: ConfigFile,
+    config_error: Option<FriendlyError>,
+
+    settings: SettingsDraft,
+    saved_settings: SettingsDraft,
+    settings_test: TestState,
+    show_password: bool,
+    theme_preference: ThemePreference,
+
+    url_input: String,
+    input_error: Option<String>,
+
+    queue: Vec<QueueItem>,
+    cancel_flags: HashMap<u64, Arc<AtomicBool>>,
+    stdin_senders: HashMap<u64, mpsc::Sender<String>>,
+    steam_guard: Option<SteamGuardPrompt>,
+    next_job_id: u64,
+
+    history: Vec<HistoryEntry>,
+    history_search: String,
+    history_filter: HistoryFilter,
+
+    logs: VecDeque<LogEntry>,
+    log_visible: bool,
+    auto_scroll: bool,
+
+    theme: ThemeMode,
+    applied_theme: Option<ThemeMode>,
+    tab: Tab,
+
+    toasts: Vec<Toast>,
+    next_toast_id: u64,
+
+    drag_hover: bool,
+    animation_time: f32,
+
+    closing: bool,
+    close_started_at: Option<f64>,
+
+    focus_requested: Arc<AtomicBool>,
+    window_checked: bool,
+}
+
+impl App {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        instance_listener: std::net::TcpListener,
+        focus_requested: Arc<AtomicBool>,
+    ) -> Self {
+        crate::single_instance::serve(
+            instance_listener,
+            cc.egui_ctx.clone(),
+            Arc::clone(&focus_requested),
+        );
+
+        let persisted: PersistedState = cc
+            .storage
+            .and_then(|storage| eframe::get_value(storage, eframe::APP_KEY))
+            .unwrap_or_default();
+
+        let config_path = config::default_config_path();
+        let loaded = load_configuration(&config_path);
+        let settings = SettingsDraft::from_config_file(&loaded.file);
+
+        let bridge = Bridge::new(cc.egui_ctx.clone());
+        let bridge_error = bridge.startup_error().map(str::to_string);
+        let theme_preference = persisted.theme;
+        let theme = theme_preference.resolve(cc.egui_ctx.system_theme());
+
+        let mut app = Self {
+            bridge,
+            bridge_error,
+            browser: None,
+            browser_pending_ids: Vec::new(),
+            config_path,
+            config: loaded.resolved,
+            config_file: loaded.file,
+            config_error: loaded.error,
+            settings: settings.clone(),
+            saved_settings: settings,
+            settings_test: TestState::None,
+            show_password: false,
+            theme_preference,
+            url_input: String::new(),
+            input_error: None,
+            queue: persisted.queue,
+            cancel_flags: HashMap::new(),
+            stdin_senders: HashMap::new(),
+            steam_guard: None,
+            next_job_id: 1,
+            history: persisted.history,
+            history_search: String::new(),
+            history_filter: HistoryFilter::All,
+            logs: VecDeque::new(),
+            log_visible: persisted.log_visible,
+            auto_scroll: persisted.auto_scroll,
+            theme,
+            applied_theme: None,
+            tab: persisted.tab,
+            toasts: Vec::new(),
+            next_toast_id: 1,
+            drag_hover: false,
+            animation_time: 0.0,
+            closing: false,
+            close_started_at: None,
+            focus_requested,
+            window_checked: false,
+        };
+
+        // Jobs cannot survive a process restart. Keep the cards visible but
+        // mark them as interrupted instead of leaving them permanently queued.
+        for item in &mut app.queue {
+            if item.status.is_active() {
+                item.status = QueueStatus::Cancelled;
+                item.phase = "Interrupted when the app closed".to_string();
+                item.error = None;
+                item.finished_at = Some(now_unix_seconds());
+            }
+            item.shown_progress = item.progress.clamp(0.0, 1.0);
+        }
+
+        app.next_job_id = app
+            .queue
+            .iter()
+            .map(|item| item.job_id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+
+        app.history.sort_by_key(|entry| entry.finished_at);
+
+        match &app.config_error {
+            Some(error) => {
+                app.push_log(
+                    LogLevel::Error,
+                    "Settings",
+                    format!("{}: {}", error.title, single_line(&error.detail)),
+                );
+            }
+            None => {
+                app.push_log(
+                    LogLevel::Success,
+                    "Settings",
+                    format!("Loaded configuration from `{}`", app.config_path.display()),
+                );
+            }
+        }
+        app.push_log(
+            LogLevel::Info,
+            "App",
+            "Downloads run one at a time in the background.",
+        );
+
+        if let Some(message) = app.bridge_error.clone() {
+            app.push_log(LogLevel::Error, "App", message);
+        }
+
+        if let Some(error) = app.config_error.clone() {
+            app.show_error_toast(&error, Some(ToastAction::OpenSettings));
+        }
+        if let Some(message) = app.bridge_error.clone() {
+            let error = FriendlyError::new(
+                FailureKind::Unknown,
+                "Background worker unavailable",
+                message,
+                Some("Restart the GUI and try again.".to_string()),
+            );
+            app.show_error_toast(&error, None);
+        }
+
+        theme::apply(&cc.egui_ctx, app.theme);
+        app.applied_theme = Some(app.theme);
+
+        app
+    }
+
+    fn active_jobs(&self) -> usize {
+        self.queue
+            .iter()
+            .filter(|item| item.status.is_active())
+            .count()
+    }
+
+    fn push_log(&mut self, level: LogLevel, source: impl Into<String>, message: impl Into<String>) {
+        let source = source.into();
+        let message = message.into();
+
+        for line in message.lines() {
+            let line = line.trim_end();
+            if line.trim().is_empty() {
+                continue;
+            }
+
+            self.logs.push_back(LogEntry {
+                level,
+                source: source.clone(),
+                message: line.to_string(),
+            });
+
+            if self.logs.len() > 2_500 {
+                self.logs.pop_front();
+            }
+        }
+    }
+
+    fn push_toast(
+        &mut self,
+        kind: ToastKind,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        action: Option<ToastAction>,
+    ) {
+        let id = self.next_toast_id;
+        self.next_toast_id = self.next_toast_id.saturating_add(1);
+
+        let ttl = match kind {
+            ToastKind::Success => 7.0,
+            ToastKind::Error => 10.0,
+            ToastKind::Info => 5.0,
+        };
+
+        if self.toasts.len() >= 4 {
+            self.toasts.remove(0);
+        }
+
+        self.toasts.push(Toast {
+            id,
+            kind,
+            title: title.into(),
+            message: truncate_chars(&single_line(&message.into()), 240),
+            action,
+            age: 0.0,
+            ttl,
+        });
+    }
+
+    fn show_error_toast(&mut self, error: &FriendlyError, action: Option<ToastAction>) {
+        self.push_toast(
+            ToastKind::Error,
+            error.title.clone(),
+            error.detail.clone(),
+            action,
+        );
+    }
+
+    fn refresh_resolved_config(&mut self) -> Result<AppConfig, FriendlyError> {
+        match config::read_file(&self.config_path) {
+            Ok(file) => {
+                self.config_file = file.clone();
+                match resolve_config_file(&file, &self.config_path) {
+                    Ok(resolved) => {
+                        self.config = Some(resolved.clone());
+                        self.config_error = None;
+                        Ok(resolved)
+                    }
+                    Err(error) => {
+                        let friendly = friendly_anyhow(&error);
+                        self.config = None;
+                        self.config_error = Some(friendly.clone());
+                        Err(friendly)
+                    }
+                }
+            }
+            Err(error) => {
+                let friendly = friendly_anyhow(&error);
+                self.config = None;
+                self.config_error = Some(friendly.clone());
+                Err(friendly)
+            }
+        }
+    }
+
+    fn add_from_input(&mut self) {
+        let ids = parse_workshop_ids(&self.url_input);
+        if ids.is_empty() {
+            self.input_error = Some(
+                "Paste a Steam Workshop link or a numeric ID, for example \
+                 https://steamcommunity.com/sharedfiles/filedetails/?id=123456789."
+                    .to_string(),
+            );
+            return;
+        }
+
+        self.input_error = None;
+        if self.enqueue(ids, "input", false) > 0 {
+            self.url_input.clear();
+        }
+    }
+
+    fn enqueue(&mut self, ids: Vec<String>, origin: &str, allow_installed: bool) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+
+        let config = match self.refresh_resolved_config() {
+            Ok(config) => config,
+            Err(error) => {
+                self.tab = Tab::Settings;
+                self.show_error_toast(&error, Some(ToastAction::OpenSettings));
+                return 0;
+            }
+        };
+
+        let mut added = 0_usize;
+        let mut duplicates = 0_usize;
+        let mut already_installed = 0_usize;
+
+        for workshop_id in ids {
+            if !allow_installed {
+                if let Some(target) = self.installed_target(&workshop_id) {
+                    already_installed = already_installed.saturating_add(1);
+                    self.push_log(
+                        LogLevel::Info,
+                        "Queue",
+                        format!(
+                            "Workshop item #{workshop_id} is already installed at `{}`; use Install again to refresh it.",
+                            target.display()
+                        ),
+                    );
+                    continue;
+                }
+            }
+
+            if self
+                .queue
+                .iter()
+                .any(|item| item.workshop_id == workshop_id && item.status.is_active())
+            {
+                duplicates = duplicates.saturating_add(1);
+                continue;
+            }
+
+            let job_id = self.next_job_id;
+            self.next_job_id = self.next_job_id.saturating_add(1);
+
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (stdin_sender, stdin_receiver) = mpsc::channel();
+            self.queue.push(QueueItem::new(
+                job_id,
+                workshop_id.clone(),
+                now_unix_seconds(),
+            ));
+            self.cancel_flags.insert(job_id, Arc::clone(&cancel));
+            self.stdin_senders.insert(job_id, stdin_sender);
+
+            let request = JobRequest {
+                job_id,
+                workshop_id: workshop_id.clone(),
+                config: config.clone(),
+                cancel,
+                stdin_lines: Arc::new(Mutex::new(stdin_receiver)),
+            };
+
+            match self.bridge.submit(request) {
+                Ok(()) => {
+                    added = added.saturating_add(1);
+                    self.push_log(
+                        LogLevel::Info,
+                        "Queue",
+                        format!("Queued workshop item #{workshop_id}"),
+                    );
+                }
+                Err(message) => {
+                    self.cancel_flags.remove(&job_id);
+                    self.stdin_senders.remove(&job_id);
+                    let error = FriendlyError::new(
+                        FailureKind::Settings,
+                        "Background worker unavailable",
+                        message,
+                        Some("Restart the GUI and try again.".to_string()),
+                    );
+                    if let Some(item) = self.queue.iter_mut().find(|item| item.job_id == job_id) {
+                        item.status = QueueStatus::Failed;
+                        item.phase = "Failed".to_string();
+                        item.error = Some(error.clone());
+                        item.finished_at = Some(now_unix_seconds());
+                    }
+                    self.push_log(
+                        LogLevel::Error,
+                        "Queue",
+                        format!(
+                            "Could not queue workshop item #{workshop_id}: {}",
+                            single_line(&error.detail)
+                        ),
+                    );
+                    self.show_error_toast(&error, None);
+                }
+            }
+        }
+
+        if added > 0 {
+            self.tab = Tab::Queue;
+            self.push_toast(
+                ToastKind::Info,
+                "Added to queue",
+                format!(
+                    "{added} item{} waiting to download.",
+                    if added == 1 { "" } else { "s" }
+                ),
+                None,
+            );
+            self.push_log(
+                LogLevel::Info,
+                "Queue",
+                format!("{added} item(s) added from {origin}."),
+            );
+        }
+
+        if duplicates > 0 {
+            self.push_toast(
+                ToastKind::Info,
+                "Already queued",
+                format!(
+                    "{duplicates} item{} skipped because the same workshop item is already active.",
+                    if duplicates == 1 { "" } else { "s" }
+                ),
+                None,
+            );
+        }
+
+        if already_installed > 0 {
+            self.push_toast(
+                ToastKind::Info,
+                "Already installed",
+                format!(
+                    "{already_installed} item{} skipped; use Install again on its card to refresh.",
+                    if already_installed == 1 { "" } else { "s" }
+                ),
+                None,
+            );
+        }
+
+        added
+    }
+
+    fn installed_target(&self, workshop_id: &str) -> Option<PathBuf> {
+        self.history
+            .iter()
+            .rev()
+            .find(|entry| entry.installed && entry.workshop_id == workshop_id)
+            .and_then(|entry| entry.target.as_ref())
+            .filter(|target| target.is_dir())
+            .cloned()
+    }
+
+    fn restart_job(&mut self, job_id: u64) {
+        let index = match self.queue.iter().position(|item| item.job_id == job_id) {
+            Some(index) => index,
+            None => return,
+        };
+        if self.queue[index].status.is_active() {
+            return;
+        }
+
+        let workshop_id = self.queue[index].workshop_id.clone();
+        let config = match self.refresh_resolved_config() {
+            Ok(config) => config,
+            Err(error) => {
+                self.tab = Tab::Settings;
+                self.show_error_toast(&error, Some(ToastAction::OpenSettings));
+                return;
+            }
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (stdin_sender, stdin_receiver) = mpsc::channel();
+        if let Some(item) = self.queue.get_mut(index) {
+            item.status = QueueStatus::Queued;
+            item.progress = 0.0;
+            item.shown_progress = 0.0;
+            item.phase = "Waiting in queue".to_string();
+            item.error = None;
+            item.target = None;
+            item.finished_at = None;
+            item.attempts = item.attempts.saturating_add(1);
+        }
+        self.cancel_flags.insert(job_id, Arc::clone(&cancel));
+        self.stdin_senders.insert(job_id, stdin_sender);
+
+        let request = JobRequest {
+            job_id,
+            workshop_id: workshop_id.clone(),
+            config,
+            cancel,
+            stdin_lines: Arc::new(Mutex::new(stdin_receiver)),
+        };
+
+        if let Err(message) = self.bridge.submit(request) {
+            self.cancel_flags.remove(&job_id);
+            self.stdin_senders.remove(&job_id);
+            let error = FriendlyError::new(
+                FailureKind::Settings,
+                "Background worker unavailable",
+                message,
+                Some("Restart the GUI and try again.".to_string()),
+            );
+            if let Some(item) = self.queue.get_mut(index) {
+                item.status = QueueStatus::Failed;
+                item.phase = "Failed".to_string();
+                item.error = Some(error.clone());
+                item.finished_at = Some(now_unix_seconds());
+            }
+            self.push_log(LogLevel::Error, "Queue", single_line(&error.detail));
+            self.show_error_toast(&error, None);
+            return;
+        }
+
+        self.tab = Tab::Queue;
+        self.push_log(
+            LogLevel::Info,
+            "Queue",
+            format!("Re-queuing workshop item #{workshop_id}"),
+        );
+    }
+
+    fn cancel_job(&mut self, job_id: u64) {
+        let Some(cancel) = self.cancel_flags.get(&job_id) else {
+            self.push_log(
+                LogLevel::Warning,
+                "Queue",
+                format!("No cancellation handle is available for job {job_id}."),
+            );
+            return;
+        };
+        cancel.store(true, Ordering::Relaxed);
+
+        let mut cancelled_id = None;
+        if let Some(item) = self
+            .queue
+            .iter_mut()
+            .find(|item| item.job_id == job_id && item.status.is_cancelable())
+        {
+            item.status = QueueStatus::Cancelling;
+            item.phase = "Stopping download…".to_string();
+            cancelled_id = Some(item.workshop_id.clone());
+        }
+
+        if let Some(workshop_id) = cancelled_id {
+            self.push_log(
+                LogLevel::Info,
+                "Queue",
+                format!("Cancellation requested for workshop item #{workshop_id}"),
+            );
+        }
+    }
+
+    fn remove_job(&mut self, job_id: u64) {
+        let removable = self
+            .queue
+            .iter()
+            .find(|item| item.job_id == job_id)
+            .map(|item| !item.status.is_active())
+            .unwrap_or(false);
+
+        if removable {
+            self.queue.retain(|item| item.job_id != job_id);
+            self.cancel_flags.remove(&job_id);
+            self.stdin_senders.remove(&job_id);
+            if self
+                .steam_guard
+                .as_ref()
+                .is_some_and(|prompt| prompt.job_id == job_id)
+            {
+                self.steam_guard = None;
+            }
+        }
+    }
+
+    fn clear_finished(&mut self) {
+        self.queue.retain(|item| item.status.is_active());
+        let active: Vec<u64> = self.queue.iter().map(|item| item.job_id).collect();
+        self.cancel_flags
+            .retain(|job_id, _| active.contains(job_id));
+        self.stdin_senders
+            .retain(|job_id, _| active.contains(job_id));
+        if self
+            .steam_guard
+            .as_ref()
+            .is_some_and(|prompt| !active.contains(&prompt.job_id))
+        {
+            self.steam_guard = None;
+        }
+    }
+
+    fn finish_job(&mut self, job_id: u64, outcome: JobOutcome) {
+        self.cancel_flags.remove(&job_id);
+        self.stdin_senders.remove(&job_id);
+        if self
+            .steam_guard
+            .as_ref()
+            .is_some_and(|prompt| prompt.job_id == job_id)
+        {
+            self.steam_guard = None;
+        }
+        let now = now_unix_seconds();
+
+        let workshop_id = match self.queue.iter().find(|item| item.job_id == job_id) {
+            Some(item) => item.workshop_id.clone(),
+            None => return,
+        };
+
+        match outcome {
+            JobOutcome::Installed { title, target } => {
+                if let Some(item) = self.queue.iter_mut().find(|item| item.job_id == job_id) {
+                    item.status = QueueStatus::Installed;
+                    item.title = Some(title.clone());
+                    item.target = Some(target.clone());
+                    item.progress = 1.0;
+                    item.phase = "Installed".to_string();
+                    item.error = None;
+                    item.finished_at = Some(now);
+                }
+
+                self.history.push(HistoryEntry {
+                    workshop_id,
+                    title: title.clone(),
+                    target: Some(target.clone()),
+                    installed: true,
+                    finished_at: now,
+                    message: None,
+                });
+                self.trim_history();
+
+                self.push_log(
+                    LogLevel::Success,
+                    "App",
+                    format!("Installed `{title}` to `{}`", target.display()),
+                );
+                self.push_toast(
+                    ToastKind::Success,
+                    "Wallpaper installed",
+                    format!("`{title}` is now available in myprojects."),
+                    Some(ToastAction::OpenFolder(target)),
+                );
+            }
+            JobOutcome::Failed { error } => {
+                if let Some(item) = self.queue.iter_mut().find(|item| item.job_id == job_id) {
+                    item.status = QueueStatus::Failed;
+                    item.phase = "Failed".to_string();
+                    item.error = Some(error.clone());
+                    item.finished_at = Some(now);
+                }
+
+                if error.kind == FailureKind::Settings {
+                    self.config_error = Some(error.clone());
+                }
+
+                let title = self
+                    .queue
+                    .iter()
+                    .find(|item| item.job_id == job_id)
+                    .and_then(|item| item.title.clone())
+                    .unwrap_or_else(|| format!("Workshop item {workshop_id}"));
+
+                self.history.push(HistoryEntry {
+                    workshop_id: workshop_id.clone(),
+                    title,
+                    target: None,
+                    installed: false,
+                    finished_at: now,
+                    message: Some(single_line(&error.detail)),
+                });
+                self.trim_history();
+
+                self.push_log(
+                    LogLevel::Error,
+                    "App",
+                    format!("{}: {}", error.title, single_line(&error.detail)),
+                );
+                if let Some(hint) = &error.hint {
+                    self.push_log(LogLevel::Muted, "Hint", hint.clone());
+                }
+
+                let action = match error.kind {
+                    FailureKind::Settings | FailureKind::AccessDenied | FailureKind::Login => {
+                        Some(ToastAction::OpenSettings)
+                    }
+                    FailureKind::InvalidItem => None,
+                    _ => Some(ToastAction::Retry(workshop_id)),
+                };
+                self.show_error_toast(&error, action);
+            }
+            JobOutcome::Cancelled => {
+                if let Some(item) = self.queue.iter_mut().find(|item| item.job_id == job_id) {
+                    item.status = QueueStatus::Cancelled;
+                    item.phase = "Cancelled".to_string();
+                    item.error = None;
+                    item.finished_at = Some(now);
+                }
+                self.push_log(
+                    LogLevel::Info,
+                    "App",
+                    format!("Download cancelled for workshop item #{workshop_id}"),
+                );
+            }
+        }
+
+        self.trim_queue();
+    }
+
+    fn trim_history(&mut self) {
+        while self.history.len() > 500 {
+            self.history.remove(0);
+        }
+    }
+
+    fn trim_queue(&mut self) {
+        const MAX_FINISHED: usize = 200;
+
+        while self
+            .queue
+            .iter()
+            .filter(|item| !item.status.is_active())
+            .count()
+            > MAX_FINISHED
+        {
+            let Some(index) = self.queue.iter().position(|item| !item.status.is_active()) else {
+                break;
+            };
+            let job_id = self.queue.remove(index).job_id;
+            self.cancel_flags.remove(&job_id);
+            self.stdin_senders.remove(&job_id);
+        }
+    }
+
+    fn drain_bridge(&mut self) {
+        while let Some(event) = self.bridge.try_recv() {
+            match event {
+                BridgeEvent::Started { job_id } => {
+                    if let Some(item) = self.queue.iter_mut().find(|item| item.job_id == job_id) {
+                        if item.status != QueueStatus::Cancelling {
+                            item.status = QueueStatus::Preparing;
+                            item.phase = "Preparing".to_string();
+                        }
+                        item.error = None;
+                    }
+                }
+                BridgeEvent::Phase {
+                    job_id,
+                    status,
+                    detail,
+                } => {
+                    if let Some(item) = self.queue.iter_mut().find(|item| item.job_id == job_id) {
+                        if item.status == QueueStatus::Cancelling && status.is_active() {
+                            item.phase = "Stopping download…".to_string();
+                        } else {
+                            item.status = status;
+                            item.phase = detail;
+                        }
+                    }
+                }
+                BridgeEvent::Progress { job_id, percent } => {
+                    if let Some(item) = self
+                        .queue
+                        .iter_mut()
+                        .find(|item| item.job_id == job_id && item.status.is_active())
+                    {
+                        item.progress = percent.clamp(0.0, 1.0);
+                    }
+                }
+                BridgeEvent::SteamGuard { job_id } => {
+                    if let Some(item) = self.queue.iter_mut().find(|item| item.job_id == job_id) {
+                        if item.status.is_active() {
+                            item.phase = "Steam Guard code required".to_string();
+
+                            let workshop_id = item.workshop_id.clone();
+                            let already_open = self
+                                .steam_guard
+                                .as_ref()
+                                .is_some_and(|prompt| prompt.job_id == job_id);
+                            if !already_open {
+                                self.steam_guard = Some(SteamGuardPrompt {
+                                    job_id,
+                                    workshop_id,
+                                    code: String::new(),
+                                    focused: false,
+                                });
+                            }
+                        }
+                    }
+                }
+                BridgeEvent::Log {
+                    level,
+                    source,
+                    message,
+                } => self.push_log(level, source, message),
+                BridgeEvent::Finished { job_id, outcome } => {
+                    self.finish_job(job_id, outcome);
+                }
+            }
+        }
+    }
+
+    fn tick(&mut self, context: &egui::Context) {
+        let dt = context.input(|input| input.stable_dt).clamp(0.0, 0.1);
+        self.animation_time += dt;
+
+        for item in &mut self.queue {
+            let target = item.progress.clamp(0.0, 1.0);
+            if (target - item.shown_progress).abs() < 0.0005 {
+                item.shown_progress = target;
+            } else {
+                item.shown_progress += (target - item.shown_progress) * (1.0 - (-dt * 9.0).exp());
+            }
+        }
+
+        self.toasts.retain_mut(|toast| {
+            toast.age += dt;
+            toast.age < toast.ttl
+        });
+    }
+
+    fn handle_close_request(&mut self, context: &egui::Context) {
+        let close_requested = context.input(|input| input.viewport().close_requested());
+        let has_active = self.queue.iter().any(|item| item.status.is_active());
+
+        if close_requested && !self.closing && has_active {
+            self.closing = true;
+            self.close_started_at = Some(context.input(|input| input.time));
+            self.cancel_all();
+            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.push_log(
+                LogLevel::Info,
+                "App",
+                "Stopping active downloads before closing…",
+            );
+            return;
+        }
+
+        if self.closing {
+            let still_active = self.queue.iter().any(|item| item.status.is_active());
+            let elapsed = context.input(|input| input.time) - self.close_started_at.unwrap_or(0.0);
+
+            if still_active && elapsed < 6.0 {
+                context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else {
+                context.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        } else if close_requested {
+            self.cancel_all();
+        }
+    }
+
+    fn cancel_all(&mut self) {
+        if let Some(browser) = &self.browser {
+            browser.close();
+        }
+        for cancel in self.cancel_flags.values() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        for item in &mut self.queue {
+            if item.status.is_active() {
+                item.status = QueueStatus::Cancelling;
+                item.phase = "Stopping before exit…".to_string();
+            }
+        }
+    }
+
+    fn poll_browser(&mut self) {
+        let (ids, is_alive, error) = match &self.browser {
+            Some(browser) => (
+                browser.drain_pending(),
+                browser.is_alive(),
+                browser.take_error(),
+            ),
+            None => return,
+        };
+
+        if let Some(err) = error {
+            self.push_log(LogLevel::Error, "Browser", &err);
+            self.push_toast(ToastKind::Error, "Browser Error", err, None);
+        }
+
+        for id in ids {
+            if !self.browser_pending_ids.contains(&id) {
+                self.push_log(
+                    LogLevel::Info,
+                    "Browser",
+                    format!("Selected workshop item #{id} in browser"),
+                );
+                self.push_toast(
+                    ToastKind::Info,
+                    "Wallpaper selected",
+                    format!("Item #{id} ready to install from Browse tab."),
+                    None,
+                );
+                self.browser_pending_ids.push(id);
+            }
+        }
+
+        if !is_alive {
+            self.browser = None;
+            self.push_log(LogLevel::Info, "Browser", "Workshop browser window closed.");
+        }
+    }
+
+    fn handle_browse_action(&mut self, action: browse::BrowseAction) {
+        match action {
+            browse::BrowseAction::OpenBrowser => {
+                if self.browser.as_ref().is_some_and(|b| b.is_alive()) {
+                    self.push_toast(
+                        ToastKind::Info,
+                        "Browser already open",
+                        "The Workshop browser window is already running.",
+                        None,
+                    );
+                } else {
+                    let handle = workshop_browser::spawn();
+                    self.browser = Some(handle);
+                    self.push_log(LogLevel::Info, "Browser", "Opened Workshop browser window.");
+                    self.push_toast(
+                        ToastKind::Info,
+                        "Workshop browser opened",
+                        "Browse or click any wallpaper in the new window.",
+                        None,
+                    );
+                }
+            }
+            browse::BrowseAction::CloseBrowser => {
+                if let Some(browser) = &self.browser {
+                    browser.close();
+                    self.push_log(
+                        LogLevel::Info,
+                        "Browser",
+                        "Closing Workshop browser window…",
+                    );
+                }
+            }
+            browse::BrowseAction::Enqueue(id) => {
+                self.browser_pending_ids.retain(|item| item != &id);
+                self.enqueue(vec![id], "browser", false);
+            }
+        }
+    }
+
+    fn handle_drop(&mut self, context: &egui::Context) {
+        let hovered = context.input(|input| input.raw.hovered_files.clone());
+        self.drag_hover = !hovered.is_empty();
+
+        let dropped = context.input(|input| input.raw.dropped_files.clone());
+        if dropped.is_empty() {
+            return;
+        }
+
+        self.drag_hover = false;
+        if self.closing {
+            return;
+        }
+
+        let mut text = String::new();
+        for file in &dropped {
+            text.push_str(&dropped_file_text(file));
+            text.push('\n');
+        }
+
+        let ids = parse_workshop_ids(&text);
+        if ids.is_empty() {
+            let error = FriendlyError::new(
+                FailureKind::InvalidItem,
+                "No Workshop link found",
+                "The dropped item did not contain a Steam Workshop link or numeric ID.",
+                Some(
+                    "Drop a Steam Community workshop link, a steam:// link, or a text file \
+                     containing one."
+                        .to_string(),
+                ),
+            );
+            self.push_log(
+                LogLevel::Warning,
+                "Drop",
+                "Dropped content did not contain a workshop ID.",
+            );
+            self.show_error_toast(&error, None);
+            return;
+        }
+
+        self.enqueue(ids, "drop", false);
+    }
+
+    fn handle_queue_action(&mut self, context: &egui::Context, action: queue::QueueAction) {
+        match action {
+            queue::QueueAction::Cancel(job_id) => self.cancel_job(job_id),
+            queue::QueueAction::Retry(job_id) => self.restart_job(job_id),
+            queue::QueueAction::Remove(job_id) => self.remove_job(job_id),
+            queue::QueueAction::OpenFolder(path) => self.open_folder(&path),
+            queue::QueueAction::OpenWorkshop(id) => self.open_workshop_page(&id),
+            queue::QueueAction::CopyId(id) => self.copy_workshop_id(context, &id),
+        }
+    }
+
+    fn handle_history_action(&mut self, context: &egui::Context, action: history::HistoryAction) {
+        match action {
+            history::HistoryAction::OpenFolder(path) => self.open_folder(&path),
+            history::HistoryAction::Retry(workshop_id) => {
+                self.enqueue(vec![workshop_id], "history", true);
+            }
+            history::HistoryAction::Clear => {
+                if !self.history.is_empty() {
+                    self.history.clear();
+                    self.push_log(LogLevel::Info, "History", "Cleared download history.");
+                    self.push_toast(
+                        ToastKind::Info,
+                        "History cleared",
+                        "Previously recorded downloads were removed from this list.",
+                        None,
+                    );
+                }
+            }
+            history::HistoryAction::OpenWorkshop(id) => self.open_workshop_page(&id),
+            history::HistoryAction::CopyId(id) => self.copy_workshop_id(context, &id),
+        }
+    }
+
+    fn open_workshop_page(&mut self, workshop_id: &str) {
+        let url = format!("https://steamcommunity.com/sharedfiles/filedetails/?id={workshop_id}");
+        match open_in_browser(&url) {
+            Ok(()) => {
+                self.push_log(
+                    LogLevel::Info,
+                    "Workshop",
+                    format!("Opened workshop page for #{workshop_id} in browser"),
+                );
+            }
+            Err(error) => {
+                self.push_log(
+                    LogLevel::Warning,
+                    "Workshop",
+                    format!("Could not open browser: {error}"),
+                );
+            }
+        }
+    }
+
+    fn copy_workshop_id(&mut self, context: &egui::Context, workshop_id: &str) {
+        context.copy_text(workshop_id.to_string());
+        self.push_toast(
+            ToastKind::Info,
+            "Copied ID",
+            format!("Workshop ID #{workshop_id} copied to clipboard."),
+            None,
+        );
+    }
+
+    fn handle_header_action(&mut self, action: header::HeaderAction) {
+        match action {
+            header::HeaderAction::ToggleTheme => {
+                let target = self.theme.toggled();
+                self.theme = target;
+                self.theme_preference = ThemePreference::from_mode(target);
+            }
+            header::HeaderAction::ToggleLogs => {
+                self.log_visible = !self.log_visible;
+            }
+            header::HeaderAction::OpenSettings => {
+                self.tab = Tab::Settings;
+            }
+            header::HeaderAction::OpenMyProjects => self.open_myprojects(),
+        }
+    }
+
+    fn handle_settings_action(&mut self, action: settings::SettingsAction) {
+        match action {
+            settings::SettingsAction::Save => self.save_settings(),
+            settings::SettingsAction::Test => self.test_settings(),
+            settings::SettingsAction::Reload => self.reload_settings(),
+            settings::SettingsAction::Revert => {
+                self.settings = self.saved_settings.clone();
+                self.settings_test = TestState::None;
+                self.push_log(LogLevel::Info, "Settings", "Reverted unsaved changes.");
+            }
+            settings::SettingsAction::OpenConfig => self.open_config_file(),
+            settings::SettingsAction::OpenPath(path) => self.open_configured_path(&path),
+        }
+    }
+
+    fn handle_log_action(&mut self, context: &egui::Context, action: logs::LogAction) {
+        match action {
+            logs::LogAction::Copy => {
+                let mut text = String::new();
+                for entry in &self.logs {
+                    text.push_str(&entry.source);
+                    text.push_str(": ");
+                    text.push_str(&entry.message);
+                    text.push('\n');
+                }
+                context.copy_text(text);
+                self.push_toast(
+                    ToastKind::Info,
+                    "Activity copied",
+                    "The activity log is on the clipboard.",
+                    None,
+                );
+            }
+            logs::LogAction::Clear => {
+                self.logs.clear();
+            }
+            logs::LogAction::Hide => {
+                self.log_visible = false;
+            }
+        }
+    }
+
+    fn handle_toast_response(&mut self, response: toasts::ToastResponse) {
+        match response {
+            toasts::ToastResponse::Dismiss(toast_id) => {
+                self.toasts.retain(|toast| toast.id != toast_id);
+            }
+            toasts::ToastResponse::Action { toast_id, action } => {
+                self.toasts.retain(|toast| toast.id != toast_id);
+                match action {
+                    ToastAction::OpenFolder(path) => self.open_folder(&path),
+                    ToastAction::Retry(workshop_id) => {
+                        self.enqueue(vec![workshop_id], "toast", true);
+                    }
+                    ToastAction::OpenSettings => {
+                        self.tab = Tab::Settings;
+                    }
+                }
+            }
+        }
+    }
+
+    fn test_settings(&mut self) {
+        let file = self.settings.to_config_file();
+        match resolve_config_file(&file, &self.config_path) {
+            Ok(resolved) => {
+                if let Err(error) = resolved.validate_myprojects_writable() {
+                    let message = format!("{error:#}");
+                    self.settings_test = TestState::Err(message.clone());
+                    self.push_log(LogLevel::Error, "Settings", message);
+                    return;
+                }
+
+                let has_username = resolved.username.is_some();
+                let has_password = resolved.password.is_some();
+
+                if has_username && has_password {
+                    self.settings_test = TestState::Ok(
+                        "Paths are valid and a username/password are set. The actual Steam \
+                         login is checked on the first download."
+                            .to_string(),
+                    );
+                } else if has_username {
+                    self.settings_test = TestState::Warning(
+                        "Paths are valid, but no password is set. The GUI pipes the password \
+                         and any Steam Guard code through stdin; without a password it cannot \
+                         answer either prompt. Use the CLI or save a password."
+                            .to_string(),
+                    );
+                } else if has_password {
+                    self.settings_test = TestState::Err(
+                        "A password is set without a username. Add a username or clear the \
+                         password."
+                            .to_string(),
+                    );
+                } else {
+                    self.settings_test = TestState::Warning(
+                        "Paths are valid. Anonymous sessions usually cannot download a paid \
+                         app's workshop items (AccessDenied). Add an account that owns Wallpaper \
+                         Engine if downloads fail."
+                            .to_string(),
+                    );
+                }
+
+                self.push_log(LogLevel::Info, "Settings", "Configuration test passed.");
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                self.settings_test = TestState::Err(message.clone());
+                self.push_log(LogLevel::Error, "Settings", message);
+            }
+        }
+    }
+
+    fn save_settings(&mut self) {
+        let mut file = self.settings.to_config_file();
+        let resolved = match resolve_config_file(&file, &self.config_path) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                let message = format!("{error:#}");
+                self.settings_test = TestState::Err(message.clone());
+                self.push_log(LogLevel::Error, "Settings", message.clone());
+                let friendly = friendly_anyhow(&error);
+                self.show_error_toast(&friendly, None);
+                return;
+            }
+        };
+
+        if let Err(error) = resolved.validate_myprojects_writable() {
+            let message = format!("{error:#}");
+            self.settings_test = TestState::Err(message.clone());
+            self.push_log(LogLevel::Error, "Settings", message);
+            self.show_error_toast(&friendly_anyhow(&error), None);
+            return;
+        }
+
+        // Keep the password out of config.toml when the OS credential store
+        // accepts it. Plain text in the file stays the fallback.
+        let typed_password = file.password.clone();
+        let mut password_saved = false;
+        if let (Some(username), Some(password)) =
+            (file.username.as_deref(), file.password.as_deref())
+        {
+            match credentials::save_password(username, password) {
+                Ok(()) => {
+                    file.password = None;
+                    password_saved = true;
+                    self.push_log(
+                        LogLevel::Info,
+                        "Settings",
+                        "Steam password saved to Windows Credential Manager.",
+                    );
+                }
+                Err(error) => {
+                    self.push_log(
+                        LogLevel::Warning,
+                        "Settings",
+                        format!(
+                            "Could not save the password to Windows Credential Manager; keeping it in config.toml: {error:#}"
+                        ),
+                    );
+                }
+            }
+        }
+
+        match config::save_file(&self.config_path, &file) {
+            Ok(()) => {
+                self.config_file = match config::read_file(&self.config_path) {
+                    Ok(saved) => saved,
+                    Err(_) => file,
+                };
+                self.settings = SettingsDraft::from_config_file(&self.config_file);
+                self.saved_settings = self.settings.clone();
+                if password_saved {
+                    self.settings.password = typed_password.unwrap_or_default();
+                    self.saved_settings = self.settings.clone();
+                }
+                self.config = Some(resolved);
+                self.config_error = None;
+                self.settings_test = TestState::Ok(
+                    "Settings saved and paths validated. New downloads use them immediately."
+                        .to_string(),
+                );
+                self.push_log(
+                    LogLevel::Success,
+                    "Settings",
+                    format!("Saved configuration to `{}`", self.config_path.display()),
+                );
+                self.push_toast(
+                    ToastKind::Success,
+                    "Settings saved",
+                    "New downloads will use the updated configuration.",
+                    None,
+                );
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                self.settings_test = TestState::Err(message.clone());
+                self.push_log(LogLevel::Error, "Settings", message);
+                let friendly = friendly_anyhow(&error);
+                self.show_error_toast(&friendly, None);
+            }
+        }
+    }
+
+    fn reload_settings(&mut self) {
+        match config::read_file(&self.config_path) {
+            Ok(file) => {
+                self.config_file = file.clone();
+                self.settings = SettingsDraft::from_config_file(&file);
+                self.saved_settings = self.settings.clone();
+                self.settings_test = TestState::None;
+
+                match resolve_config_file(&file, &self.config_path) {
+                    Ok(resolved) => {
+                        self.config = Some(resolved);
+                        self.config_error = None;
+                        self.push_log(
+                            LogLevel::Success,
+                            "Settings",
+                            format!(
+                                "Reloaded configuration from `{}`",
+                                self.config_path.display()
+                            ),
+                        );
+                    }
+                    Err(error) => {
+                        let friendly = friendly_anyhow(&error);
+                        self.config = None;
+                        self.config_error = Some(friendly);
+                        self.push_log(
+                            LogLevel::Warning,
+                            "Settings",
+                            format!("Configuration reloaded but needs attention: {error:#}"),
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                let friendly = friendly_anyhow(&error);
+                self.config_error = Some(friendly);
+                self.settings_test = TestState::Err(message.clone());
+                self.push_log(LogLevel::Error, "Settings", message);
+            }
+        }
+    }
+
+    fn open_myprojects(&mut self) {
+        match self.refresh_resolved_config() {
+            Ok(config) => self.open_folder(&config.myprojects_path),
+            Err(error) => {
+                self.tab = Tab::Settings;
+                self.show_error_toast(&error, Some(ToastAction::OpenSettings));
+            }
+        }
+    }
+
+    fn open_configured_path(&mut self, configured: &str) {
+        let configured = configured.trim();
+        if configured.is_empty() {
+            let error = FriendlyError::new(
+                FailureKind::Settings,
+                "No path configured",
+                "This path field is empty. Enter a path or choose another action.",
+                None,
+            );
+            self.show_error_toast(&error, Some(ToastAction::OpenSettings));
+            return;
+        }
+
+        let base = self.config_path.parent().unwrap_or_else(|| Path::new("."));
+        let path = config::resolve_path(base, configured);
+
+        if path.is_file() {
+            match path.parent() {
+                Some(parent) => self.open_folder(parent),
+                None => self.folder_error(format!("`{}` has no parent folder.", path.display())),
+            }
+        } else {
+            self.open_folder(&path);
+        }
+    }
+
+    fn open_folder(&mut self, path: &Path) {
+        match open_in_explorer(path) {
+            Ok(()) => {}
+            Err(message) => self.folder_error(message),
+        }
+    }
+
+    fn folder_error(&mut self, message: String) {
+        let error = FriendlyError::new(
+            FailureKind::Disk,
+            "Could not open folder",
+            message,
+            Some("Check that the path still exists and try again.".to_string()),
+        );
+        self.push_log(
+            LogLevel::Error,
+            "Explorer",
+            format!("{}: {}", error.title, single_line(&error.detail)),
+        );
+        self.show_error_toast(&error, None);
+    }
+
+    fn open_config_file(&mut self) {
+        match Command::new("notepad").arg(&self.config_path).spawn() {
+            Ok(_) => {
+                self.push_log(
+                    LogLevel::Info,
+                    "Settings",
+                    format!("Opened `{}` in Notepad", self.config_path.display()),
+                );
+            }
+            Err(error) => {
+                let friendly = FriendlyError::new(
+                    FailureKind::Settings,
+                    "Could not open config.toml",
+                    format!("Notepad could not be started: {error}"),
+                    Some(format!(
+                        "Open `{}` manually with a text editor.",
+                        self.config_path.display()
+                    )),
+                );
+                self.show_error_toast(&friendly, None);
+            }
+        }
+    }
+
+    fn draw(&mut self, context: &egui::Context) {
+        let resolved_theme = self.theme_preference.resolve(context.system_theme());
+        if self.theme != resolved_theme {
+            self.theme = resolved_theme;
+        }
+        let palette = theme::palette(self.theme);
+
+        egui::TopBottomPanel::top("app_header")
+            .frame(
+                Frame::new()
+                    .fill(palette.panel)
+                    .inner_margin(Margin::symmetric(18, 10)),
+            )
+            .show(context, |ui| {
+                let action = header::show(
+                    ui,
+                    header::HeaderState {
+                        theme: self.theme,
+                        theme_follows_system: self.theme_preference == ThemePreference::System,
+                        active_jobs: self.active_jobs(),
+                        log_visible: self.log_visible,
+                        myprojects: self
+                            .config
+                            .as_ref()
+                            .map(|config| config.myprojects_path.as_path()),
+                    },
+                    &palette,
+                );
+                if let Some(action) = action {
+                    self.handle_header_action(action);
+                }
+                ui.add_space(2.0);
+                ui.separator();
+            });
+
+        if self.log_visible {
+            egui::TopBottomPanel::bottom("activity_panel")
+                .resizable(true)
+                .default_height(190.0)
+                .min_height(80.0)
+                .frame(
+                    Frame::new()
+                        .fill(palette.panel)
+                        .inner_margin(Margin::symmetric(16, 10)),
+                )
+                .show(context, |ui| {
+                    let action = logs::show(ui, &self.logs, &mut self.auto_scroll, &palette);
+                    if let Some(action) = action {
+                        self.handle_log_action(context, action);
+                    }
+                });
+        } else {
+            egui::TopBottomPanel::bottom("activity_collapsed")
+                .exact_height(42.0)
+                .frame(
+                    Frame::new()
+                        .fill(palette.panel)
+                        .inner_margin(Margin::symmetric(16, 6)),
+                )
+                .show(context, |ui| {
+                    if logs::show_collapsed(ui, self.logs.len(), &palette) {
+                        self.log_visible = true;
+                    }
+                });
+        }
+
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(palette.bg)
+                    .inner_margin(Margin::symmetric(20, 12)),
+            )
+            .show(context, |ui| {
+                self.draw_tabs(ui, &palette);
+                ui.add_space(6.0);
+
+                match self.tab {
+                    Tab::Queue => self.draw_queue(ui, context, &palette),
+                    Tab::History => self.draw_history(ui, context, &palette),
+                    Tab::Browse => self.draw_browse(ui, &palette),
+                    Tab::Settings => self.draw_settings(ui, &palette),
+                }
+            });
+
+        let responses = toasts::show(context, &self.toasts, &palette);
+        for response in responses {
+            self.handle_toast_response(response);
+        }
+
+        self.draw_steam_guard(context, &palette);
+
+        if self.drag_hover {
+            drag_overlay::show(context, &palette);
+        }
+    }
+
+    fn draw_tabs(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        ui.horizontal(|ui| {
+            Frame::new()
+                .fill(palette.panel)
+                .stroke(Stroke::new(1.0, palette.border))
+                .corner_radius(egui::CornerRadius::same(9))
+                .inner_margin(Margin::symmetric(4, 4))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
+
+                    let queue_badge = if !self.queue.is_empty() {
+                        Some(self.queue.len().to_string())
+                    } else {
+                        None
+                    };
+                    if widgets::tab_button(
+                        ui,
+                        self.tab == Tab::Queue,
+                        Tab::Queue.label(),
+                        queue_badge.as_deref(),
+                        false,
+                        palette,
+                    ) {
+                        self.tab = Tab::Queue;
+                    }
+
+                    let history_badge = if !self.history.is_empty() {
+                        Some(self.history.len().to_string())
+                    } else {
+                        None
+                    };
+                    if widgets::tab_button(
+                        ui,
+                        self.tab == Tab::History,
+                        Tab::History.label(),
+                        history_badge.as_deref(),
+                        false,
+                        palette,
+                    ) {
+                        self.tab = Tab::History;
+                    }
+
+                    let browse_badge = if !self.browser_pending_ids.is_empty() {
+                        Some(self.browser_pending_ids.len().to_string())
+                    } else if self.browser.as_ref().is_some_and(|b| b.is_alive()) {
+                        Some("open".to_string())
+                    } else {
+                        None
+                    };
+                    if widgets::tab_button(
+                        ui,
+                        self.tab == Tab::Browse,
+                        Tab::Browse.label(),
+                        browse_badge.as_deref(),
+                        false,
+                        palette,
+                    ) {
+                        self.tab = Tab::Browse;
+                    }
+
+                    let settings_has_warning = self.config_error.is_some();
+                    let unsaved = !self.settings.matches(&self.saved_settings);
+                    let settings_badge = if unsaved { Some("unsaved") } else { None };
+                    if widgets::tab_button(
+                        ui,
+                        self.tab == Tab::Settings,
+                        Tab::Settings.label(),
+                        settings_badge,
+                        settings_has_warning,
+                        palette,
+                    ) {
+                        self.tab = Tab::Settings;
+                    }
+                });
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let active = self.active_jobs();
+                if active > 0 {
+                    widgets::badge(ui, &format!("{active} downloading"), palette.accent);
+                }
+            });
+        });
+        ui.add_space(4.0);
+    }
+
+    fn draw_queue(&mut self, ui: &mut egui::Ui, context: &egui::Context, palette: &Palette) {
+        if let Some(message) = self.bridge_error.clone() {
+            widgets::callout(
+                ui,
+                palette.error,
+                "Background worker unavailable",
+                &message,
+                palette,
+            );
+            ui.add_space(8.0);
+        }
+
+        self.draw_input(ui, palette);
+        ui.add_space(6.0);
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Download queue")
+                    .size(15.0)
+                    .strong()
+                    .color(palette.text),
+            );
+
+            let finished = self
+                .queue
+                .iter()
+                .filter(|item| !item.status.is_active())
+                .count();
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if finished > 0 && ui.button("Clear finished").clicked() {
+                    self.clear_finished();
+                }
+                if finished > 0 {
+                    ui.label(
+                        RichText::new(format!("{finished} finished"))
+                            .size(11.5)
+                            .color(palette.muted),
+                    );
+                }
+            });
+        });
+
+        ui.add_space(4.0);
+
+        egui::ScrollArea::vertical()
+            .id_salt("queue_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if let Some(action) = queue::show(ui, &self.queue, palette, self.animation_time) {
+                    self.handle_queue_action(context, action);
+                }
+            });
+    }
+
+    fn draw_input(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        let mut submit = false;
+        let detected_ids = parse_workshop_ids(&self.url_input);
+        let count = detected_ids.len();
+
+        widgets::card_frame(palette).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Add a wallpaper")
+                        .size(15.0)
+                        .strong()
+                        .color(palette.text),
+                );
+                if count > 0 {
+                    let text = if count == 1 {
+                        format!("Item #{} detected", detected_ids[0])
+                    } else {
+                        format!("{count} items detected")
+                    };
+                    widgets::badge(ui, &text, palette.success);
+                }
+            });
+            ui.label(
+                RichText::new(
+                    "Paste a Steam Community link, a steam:// link, or a numeric \
+                     Workshop ID.",
+                )
+                .size(11.5)
+                .color(palette.muted),
+            );
+            ui.add_space(4.0);
+
+            ui.horizontal(|ui| {
+                let button_width = 126.0;
+                let has_text = !self.url_input.is_empty();
+                let clear_width = if has_text { 52.0 } else { 0.0 };
+                let input_width =
+                    (ui.available_width() - button_width - clear_width - 12.0).max(160.0);
+
+                let response = ui.add_sized(
+                    [input_width, 32.0],
+                    TextEdit::singleline(&mut self.url_input)
+                        .id(Id::new("workshop_input"))
+                        .hint_text("https://steamcommunity.com/sharedfiles/filedetails/?id=…"),
+                );
+                if response.changed() {
+                    self.input_error = None;
+                }
+                if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    submit = true;
+                }
+
+                if has_text && ui.button("Clear").on_hover_text("Clear input").clicked() {
+                    self.url_input.clear();
+                    self.input_error = None;
+                }
+
+                let btn_text = if count > 1 {
+                    format!("Add {count} items")
+                } else {
+                    "Add to queue".to_string()
+                };
+
+                let add = ui.add(
+                    Button::new(RichText::new(btn_text).strong().color(Color32::WHITE))
+                        .fill(palette.accent)
+                        .stroke(Stroke::NONE)
+                        .min_size(Vec2::new(button_width, 32.0)),
+                );
+                if add.clicked() {
+                    submit = true;
+                }
+            });
+
+            if let Some(error) = &self.input_error {
+                ui.label(RichText::new(error).size(11.5).color(palette.error));
+            }
+
+            ui.label(
+                RichText::new(
+                    "Tip: you can drag a link, a URL shortcut, or a text file \
+                     anywhere onto this window.",
+                )
+                .size(11.0)
+                .color(palette.muted),
+            );
+        });
+
+        if submit {
+            self.add_from_input();
+        }
+    }
+
+    fn draw_history(&mut self, ui: &mut egui::Ui, context: &egui::Context, palette: &Palette) {
+        egui::ScrollArea::vertical()
+            .id_salt("history_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let action = history::show(
+                    ui,
+                    history::HistoryView {
+                        entries: &self.history,
+                        search: &mut self.history_search,
+                        filter: &mut self.history_filter,
+                    },
+                    palette,
+                );
+                if let Some(action) = action {
+                    self.handle_history_action(context, action);
+                }
+            });
+    }
+
+    fn draw_browse(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        egui::ScrollArea::vertical()
+            .id_salt("browse_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let browser_open = self.browser.as_ref().is_some_and(|b| b.is_alive());
+                let action = browse::show(
+                    ui,
+                    browse::BrowseView {
+                        browser_open,
+                        pending_ids: &self.browser_pending_ids,
+                        history: &self.history,
+                    },
+                    palette,
+                );
+                if let Some(action) = action {
+                    self.handle_browse_action(action);
+                }
+            });
+    }
+
+    fn draw_settings(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        egui::ScrollArea::vertical()
+            .id_salt("settings_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let action = settings::show(
+                    ui,
+                    settings::SettingsView {
+                        draft: &mut self.settings,
+                        saved: &self.saved_settings,
+                        config_path: &self.config_path,
+                        test_state: &self.settings_test,
+                        show_password: &mut self.show_password,
+                        theme_preference: &mut self.theme_preference,
+                        config_error: self.config_error.as_ref(),
+                    },
+                    palette,
+                );
+                if let Some(action) = action {
+                    self.handle_settings_action(action);
+                }
+            });
+    }
+
+    fn draw_steam_guard(&mut self, context: &egui::Context, palette: &Palette) {
+        let action = {
+            let Some(prompt) = &mut self.steam_guard else {
+                return;
+            };
+
+            let mut submit = false;
+            let mut cancel = false;
+
+            egui::Window::new("Steam Guard")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(context, |ui| {
+                    ui.set_width(340.0);
+                    ui.label(format!(
+                        "Steam wants a code for workshop item #{}.",
+                        prompt.workshop_id
+                    ));
+                    ui.label(
+                        RichText::new("Use the code from the Steam mobile app or email.")
+                            .size(11.5)
+                            .color(palette.muted),
+                    );
+                    ui.add_space(6.0);
+
+                    let field = ui.add(
+                        TextEdit::singleline(&mut prompt.code)
+                            .id(Id::new("steam_guard_code"))
+                            .hint_text("Steam Guard code")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if !prompt.focused {
+                        field.request_focus();
+                        prompt.focused = true;
+                    }
+                    if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                        submit = true;
+                    }
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let submit_button = Button::new(
+                            RichText::new("Submit code").strong().color(Color32::WHITE),
+                        )
+                        .fill(palette.accent)
+                        .stroke(Stroke::NONE);
+                        if ui.add(submit_button).clicked() {
+                            submit = true;
+                        }
+                        if ui.button("Cancel download").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+
+            if submit && !prompt.code.trim().is_empty() {
+                Some((prompt.job_id, prompt.code.trim().to_string(), false))
+            } else if cancel {
+                Some((prompt.job_id, String::new(), true))
+            } else {
+                None
+            }
+        };
+
+        let Some((job_id, code, cancel_job)) = action else {
+            return;
+        };
+        self.steam_guard = None;
+        if cancel_job {
+            self.cancel_job(job_id);
+            return;
+        }
+
+        if let Some(sender) = self.stdin_senders.get(&job_id) {
+            let _ = sender.send(code);
+        }
+        if let Some(item) = self.queue.iter_mut().find(|item| item.job_id == job_id) {
+            item.phase = "Checking Steam Guard code".to_string();
+        }
+    }
+
+    /// A restored window can end up entirely off-screen after a monitor
+    /// change. Only move it when no useful part is visible, so normal
+    /// multi-monitor positions are left alone.
+    fn clamp_window_to_monitor(&mut self, context: &egui::Context) {
+        if self.window_checked {
+            return;
+        }
+
+        let viewport = context.input(|input| input.viewport().clone());
+        let (Some(outer), Some(monitor)) = (viewport.outer_rect, viewport.monitor_size) else {
+            return;
+        };
+        self.window_checked = true;
+
+        let visible_x = outer.max.x > 40.0 && outer.min.x < monitor.x - 40.0;
+        let visible_y = outer.max.y > 40.0 && outer.min.y < monitor.y - 40.0;
+        if visible_x && visible_y {
+            return;
+        }
+
+        let x = ((monitor.x - outer.width()) / 2.0).max(0.0);
+        let y = ((monitor.y - outer.height()) / 2.0).max(0.0);
+        context.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
+    }
+
+    fn request_repaint(&self, context: &egui::Context) {
+        let animating = self.closing
+            || !self.toasts.is_empty()
+            || self.queue.iter().any(|item| {
+                item.status.is_running()
+                    || item.status == QueueStatus::Cancelling
+                    || (item.progress - item.shown_progress).abs() > 0.001
+            });
+
+        if animating {
+            context.request_repaint_after(Duration::from_millis(16));
+        } else if self.browser.as_ref().is_some_and(|b| b.is_alive()) {
+            context.request_repaint_after(Duration::from_millis(200));
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.applied_theme != Some(self.theme) {
+            theme::apply(context, self.theme);
+            self.applied_theme = Some(self.theme);
+        }
+
+        if self.focus_requested.swap(false, Ordering::Relaxed) {
+            context.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        self.clamp_window_to_monitor(context);
+
+        self.handle_close_request(context);
+        self.tick(context);
+        self.handle_drop(context);
+        self.drain_bridge();
+        self.poll_browser();
+        self.draw(context);
+        self.request_repaint(context);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        let state = PersistedState {
+            theme: self.theme_preference,
+            tab: self.tab,
+            log_visible: self.log_visible,
+            auto_scroll: self.auto_scroll,
+            queue: self.queue.clone(),
+            history: self.history.clone(),
+        };
+        eframe::set_value(storage, eframe::APP_KEY, &state);
+    }
+
+    fn auto_save_interval(&self) -> Duration {
+        Duration::from_secs(5)
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.cancel_all();
+    }
+}
+
+/// Shared by startup, Settings test/save/reload, and queue submission so every
+/// entry point applies the same validation.
+fn resolve_config_file(file: &ConfigFile, config_path: &Path) -> anyhow::Result<AppConfig> {
+    file.resolve(config_path).and_then(|resolved| {
+        resolved.validate()?;
+        Ok(resolved)
+    })
+}
+
+struct LoadedConfiguration {
+    file: ConfigFile,
+    resolved: Option<AppConfig>,
+    error: Option<FriendlyError>,
+}
+
+fn load_configuration(config_path: &Path) -> LoadedConfiguration {
+    let file = match config::read_file(config_path) {
+        Ok(file) => file,
+        Err(error) => {
+            if !config_path.exists() {
+                if let Err(create_error) = config::ensure_template(config_path) {
+                    return LoadedConfiguration {
+                        file: ConfigFile::suggested(config_path),
+                        resolved: None,
+                        error: Some(friendly_anyhow(&create_error)),
+                    };
+                }
+
+                match config::read_file(config_path) {
+                    Ok(file) => file,
+                    Err(retry_error) => {
+                        return LoadedConfiguration {
+                            file: ConfigFile::suggested(config_path),
+                            resolved: None,
+                            error: Some(friendly_anyhow(&retry_error)),
+                        };
+                    }
+                }
+            } else {
+                return LoadedConfiguration {
+                    file: ConfigFile::suggested(config_path),
+                    resolved: None,
+                    error: Some(friendly_anyhow(&error)),
+                };
+            }
+        }
+    };
+
+    match resolve_config_file(&file, config_path) {
+        Ok(resolved) => LoadedConfiguration {
+            file,
+            resolved: Some(resolved),
+            error: None,
+        },
+        Err(error) => LoadedConfiguration {
+            file,
+            resolved: None,
+            error: Some(friendly_anyhow(&error)),
+        },
+    }
+}
+
+fn parse_workshop_ids(text: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+
+    for line in text.lines() {
+        for token in line
+            .split_whitespace()
+            .flat_map(|token| token.split([',', ';']))
+        {
+            let token = token.trim();
+            if token.is_empty() {
+                continue;
+            }
+
+            if let Some(id) = workshop::extract_workshop_id(token) {
+                push_unique(&mut ids, id);
+            }
+
+            if ids.len() >= 50 {
+                return ids;
+            }
+        }
+    }
+
+    ids
+}
+
+fn push_unique(ids: &mut Vec<String>, id: String) {
+    if !ids.contains(&id) {
+        ids.push(id);
+    }
+}
+
+fn dropped_file_text(file: &egui::DroppedFile) -> String {
+    const MAX_TEXT_BYTES: u64 = 1024 * 1024;
+
+    if let Some(bytes) = &file.bytes {
+        if bytes.len() as u64 <= MAX_TEXT_BYTES {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+    }
+
+    if let Some(path) = &file.path {
+        if let Ok(metadata) = fs::metadata(path) {
+            if metadata.is_file() && metadata.len() <= MAX_TEXT_BYTES {
+                if let Ok(text) = fs::read_to_string(path) {
+                    return text;
+                }
+            }
+        }
+        return path.display().to_string();
+    }
+
+    file.name.clone()
+}
+
+fn open_in_explorer(path: &Path) -> Result<(), String> {
+    let argument = explorer_argument(path)?;
+
+    Command::new("explorer.exe")
+        .arg(argument)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Explorer could not be started: {error}"))
+}
+
+fn open_in_browser(url: &str) -> Result<(), String> {
+    let mut command = Command::new("cmd");
+    command.args(["/c", "start", "", url]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Browser could not be opened: {error}"))
+}
+
+/// Returns the absolute, native-separator path Explorer expects.
+///
+/// Explorer treats forward-slash or relative arguments as shell locations and
+/// can silently fall back to the user's Documents folder. Resolving to an
+/// absolute path with backslashes avoids that.
+fn explorer_argument(path: &Path) -> Result<PathBuf, String> {
+    if !path.exists() {
+        return Err(format!("`{}` does not exist.", path.display()));
+    }
+
+    let absolute = fs::canonicalize(path)
+        .map_err(|error| format!("Could not resolve `{}`: {error}", path.display()))?;
+    let text = absolute.to_string_lossy();
+    let text = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        text.into_owned()
+    };
+
+    Ok(PathBuf::from(text.replace('/', "\\")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct MemoryStorage(Option<String>);
+
+    impl eframe::Storage for MemoryStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            if key == eframe::APP_KEY {
+                self.0.clone()
+            } else {
+                None
+            }
+        }
+
+        fn set_string(&mut self, key: &str, value: String) {
+            if key == eframe::APP_KEY {
+                self.0 = Some(value);
+            }
+        }
+
+        fn flush(&mut self) {}
+    }
+
+    fn sample_persisted_state() -> PersistedState {
+        PersistedState {
+            theme: ThemePreference::Light,
+            tab: Tab::Queue,
+            log_visible: true,
+            auto_scroll: true,
+            queue: vec![
+                QueueItem {
+                    job_id: 1,
+                    workshop_id: "555555555".to_string(),
+                    title: Some("Cancelled Test Wallpaper".to_string()),
+                    status: QueueStatus::Cancelled,
+                    progress: 0.42,
+                    shown_progress: 0.42,
+                    phase: "Cancelled".to_string(),
+                    error: None,
+                    target: Some(PathBuf::from(
+                        "D:/SteamLibrary/steamapps/common/wallpaper_engine/projects/myprojects/555555555",
+                    )),
+                    added_at: 1_794_400_000,
+                    finished_at: Some(1_794_400_100),
+                    attempts: 1,
+                },
+                QueueItem {
+                    job_id: 2,
+                    workshop_id: "666666666".to_string(),
+                    title: Some("Failed Test Wallpaper".to_string()),
+                    status: QueueStatus::Failed,
+                    progress: 0.0,
+                    shown_progress: 0.0,
+                    phase: "Failed".to_string(),
+                    error: Some(FriendlyError::new(
+                        FailureKind::Login,
+                        "Steam sign-in failed",
+                        "DepotDownloaderMod could not sign in.",
+                        Some("Check your Steam username and password in Settings.".to_string()),
+                    )),
+                    target: None,
+                    added_at: 1_794_400_000,
+                    finished_at: Some(1_794_400_200),
+                    attempts: 2,
+                },
+            ],
+            history: vec![
+                HistoryEntry {
+                    workshop_id: "123456789".to_string(),
+                    title: "Neon City Loop".to_string(),
+                    target: Some(PathBuf::from(
+                        "D:/SteamLibrary/steamapps/common/wallpaper_engine/projects/myprojects/123456789",
+                    )),
+                    installed: true,
+                    finished_at: 1_794_400_000,
+                    message: None,
+                },
+                HistoryEntry {
+                    workshop_id: "987654321".to_string(),
+                    title: "Aurora Over Mountains".to_string(),
+                    target: None,
+                    installed: false,
+                    finished_at: 1_794_300_000,
+                    message: Some("DepotDownloaderMod could not sign in. Check Settings.".to_string()),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn persisted_state_round_trips_through_eframe_storage() {
+        let state = sample_persisted_state();
+        let mut storage = MemoryStorage::default();
+        eframe::set_value(&mut storage, eframe::APP_KEY, &state);
+
+        let encoded = storage.0.as_ref().expect("state is encoded");
+        assert!(!encoded.is_empty());
+        let decoded: PersistedState =
+            eframe::get_value(&storage, eframe::APP_KEY).expect("persisted state can be decoded");
+
+        assert_eq!(decoded.theme, ThemePreference::Light);
+        assert_eq!(decoded.tab, Tab::Queue);
+        assert_eq!(decoded.queue.len(), 2);
+        assert_eq!(decoded.queue[0].status, QueueStatus::Cancelled);
+        assert_eq!(decoded.queue[1].status, QueueStatus::Failed);
+        assert!(decoded.queue[1].error.is_some());
+        assert_eq!(decoded.history.len(), 2);
+        assert!(decoded.history[0].installed);
+    }
+
+    #[test]
+    fn system_theme_preference_resolves_against_windows_theme() {
+        assert_eq!(
+            ThemePreference::System.resolve(Some(egui::Theme::Light)),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            ThemePreference::System.resolve(Some(egui::Theme::Dark)),
+            ThemeMode::Dark
+        );
+        assert_eq!(ThemePreference::System.resolve(None), ThemeMode::Dark);
+        assert_eq!(
+            ThemePreference::Dark.resolve(Some(egui::Theme::Light)),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            ThemePreference::Light.resolve(Some(egui::Theme::Dark)),
+            ThemeMode::Light
+        );
+
+        assert_eq!(ThemePreference::default(), ThemePreference::System);
+    }
+
+    #[test]
+    fn explorer_arguments_are_absolute_native_paths() {
+        let directory = std::env::temp_dir().join("wallpaper-workshop-gui-explorer-test");
+        fs::create_dir_all(&directory).expect("test directory can be created");
+
+        let forward_slashes = directory.to_string_lossy().replace('\\', "/");
+        let argument =
+            explorer_argument(Path::new(&forward_slashes)).expect("existing folder resolves");
+
+        assert!(argument.is_absolute());
+        assert!(!argument.to_string_lossy().contains('/'));
+        assert!(argument.is_dir());
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn parses_workshop_links_ids_and_steam_urls() {
+        let ids = parse_workshop_ids(
+            "https://steamcommunity.com/sharedfiles/filedetails/?id=123456789&searchtext=\n\
+             steam://url/CommunityFilePage/987654321\n\
+             555\n\
+             not a link",
+        );
+        assert_eq!(ids, vec!["123456789", "987654321", "555"]);
+    }
+
+    #[test]
+    fn extracts_multiple_ids_from_one_line_and_deduplicates() {
+        let ids = parse_workshop_ids(
+            "https://steamcommunity.com/sharedfiles/filedetails/?id=111 \
+             https://steamcommunity.com/sharedfiles/filedetails/?id=222 111",
+        );
+        assert_eq!(ids, vec!["111", "222"]);
+    }
+
+    #[test]
+    fn rejects_text_without_a_valid_id() {
+        assert!(parse_workshop_ids("").is_empty());
+        assert!(parse_workshop_ids("just some words").is_empty());
+        assert!(parse_workshop_ids("0").is_empty());
+    }
+
+    #[test]
+    fn caps_dropped_input_at_fifty_unique_ids() {
+        let text = (1..=80)
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let ids = parse_workshop_ids(&text);
+        assert_eq!(ids.len(), 50);
+        assert_eq!(ids.first().map(String::as_str), Some("1"));
+        assert_eq!(ids.last().map(String::as_str), Some("50"));
+    }
+
+    #[test]
+    fn settings_draft_normalizes_credentials() {
+        let draft = SettingsDraft {
+            depot_downloader_path: "  DepotDownloaderMod/DepotDownloaderMod.exe  ".to_string(),
+            myprojects_path: "  D:/projects  ".to_string(),
+            username: "  account  ".to_string(),
+            password: "  secret  ".to_string(),
+        };
+
+        let file = draft.to_config_file();
+        assert_eq!(
+            file.depot_downloader_path,
+            "DepotDownloaderMod/DepotDownloaderMod.exe"
+        );
+        assert_eq!(file.myprojects_path, "D:/projects");
+        assert_eq!(file.username.as_deref(), Some("account"));
+        assert_eq!(file.password.as_deref(), Some("  secret  "));
+    }
+
+    #[test]
+    fn blank_credentials_are_omitted_from_the_config() {
+        let draft = SettingsDraft {
+            depot_downloader_path: "tool.exe".to_string(),
+            myprojects_path: "D:/projects".to_string(),
+            username: "   ".to_string(),
+            password: String::new(),
+        };
+
+        let file = draft.to_config_file();
+        assert_eq!(file.username, None);
+        assert_eq!(file.password, None);
+    }
+
+    #[test]
+    fn browse_tab_label_and_drain_pending() {
+        assert_eq!(Tab::Browse.label(), "Browse");
+
+        let pending_ids = Arc::new(Mutex::new(vec!["123".to_string(), "456".to_string()]));
+        let handle = BrowserHandle {
+            pending_ids: Arc::clone(&pending_ids),
+            close_requested: Arc::new(AtomicBool::new(false)),
+            is_open: Arc::new(AtomicBool::new(true)),
+            error: Arc::new(Mutex::new(None)),
+        };
+
+        assert!(handle.is_alive());
+        let drained = handle.drain_pending();
+        assert_eq!(drained, vec!["123", "456"]);
+        assert!(handle.drain_pending().is_empty());
+    }
+}

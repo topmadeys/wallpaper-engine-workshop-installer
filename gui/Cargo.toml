@@ -1,0 +1,21 @@
+[package]
+name = "wallpaper-workshop-gui"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.81"
+description = "Desktop GUI for the Wallpaper Workshop Installer."
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "wallpaper-workshop-gui"
+path = "src/main.rs"
+
+[dependencies]
+wallpaper-workshop-installer = { path = ".." }
+anyhow = "1.0"
+eframe = { version = "0.31.1", features = ["persistence"] }
+egui = "0.31.1"
+serde = { version = "1.0", features = ["derive"] }
+wry = "0.57"
+winit = "0.30"

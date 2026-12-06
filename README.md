@@ -1,0 +1,241 @@
+# Wallpaper Workshop Installer
+
+Download Steam Workshop wallpapers with **DepotDownloaderMod** and install them
+into **Wallpaper Engine**'s `projects/myprojects` folder.
+
+The project ships two programs that share one backend and one `config.toml`:
+
+| Binary | Purpose |
+| --- | --- |
+| `wallpaper-workshop-installer` | The original interactive CLI. |
+| `wallpaper-workshop-gui` | A Windows desktop GUI for the same workflow. |
+
+The GUI does **not** scrape console output or shell out to the CLI. Both
+frontends call the library in `src/lib.rs` directly, so progress, cancellation,
+error mapping, and installation behave the same way.
+
+## Requirements
+
+- Windows 10 or newer.
+- Rust 1.81 or newer (for building from source).
+- [DepotDownloaderMod](https://github.com/SteamAutoCracks/DepotDownloaderMod)
+  (`DepotDownloaderMod.exe`).
+- Wallpaper Engine installed through Steam.
+- A Steam account that owns Wallpaper Engine. Its workshop depots are part of a
+  paid app, so anonymous sessions are normally rejected with `AccessDenied`.
+  Shared community accounts are covered in [Steam account](#steam-account).
+
+## Steam account
+
+DepotDownloaderMod needs an account that owns Wallpaper Engine. If you do not
+own it, people post shared "free" Wallpaper Engine accounts on Instagram,
+TikTok, YouTube, and Telegram (search for "wallpaper engine free account").
+These accounts are not official: they change or disappear often, may ask for a
+Steam Guard code, and Steam can suspend accounts used this way. Both frontends
+can answer a Steam Guard code: the CLI reads it from the terminal, the GUI
+shows a code dialog when the downloader asks for one. Only enter a shared
+account password into Steam itself, never into a third-party page.
+
+## Build and run
+
+From the workspace root:
+
+```powershell
+# CLI
+cargo build --release --bin wallpaper-workshop-installer
+cargo run --bin wallpaper-workshop-installer
+
+# GUI (the -p selector is required from the workspace root)
+cargo build --release --bin wallpaper-workshop-gui
+cargo run -p wallpaper-workshop-gui --bin wallpaper-workshop-gui
+```
+
+Release binaries are written to:
+
+```text
+target\release\wallpaper-workshop-installer.exe
+target\release\wallpaper-workshop-gui.exe
+```
+
+Optional: build a CLI with the static C runtime for easier copying between
+machines:
+
+```powershell
+$env:RUSTFLAGS = "-C target-feature=+crt-static"
+cargo build --release --bin wallpaper-workshop-installer
+Remove-Item Env:\RUSTFLAGS
+```
+
+The GUI follows the Windows app theme by default. In **Settings → Appearance**
+you can switch between **System**, **Light**, and **Dark**; the header button is
+a quick Light/Dark toggle.
+
+## Using the GUI
+
+1. Make sure **Settings** points at `DepotDownloaderMod.exe` and Wallpaper
+   Engine's `myprojects` folder.
+2. Paste a Workshop link or numeric ID, or drag a link, URL shortcut, or text
+   file anywhere onto the window. Multiple links/IDs can be pasted at once (up
+   to 50).
+3. Watch each queued card for title, ID, progress, and status. Cards support
+   cancel, retry, reinstall, and **Open folder** once an install target exists.
+4. Use the collapsible **Activity** panel for color-coded logs, copy/clear, and
+   auto-scroll.
+5. **History** records successful and failed installs. Search by title, ID, or
+   error text, filter by status, retry, or open the installed folder.
+
+Settings edits the same `config.toml` as the CLI. Paths must exist before saving;
+saving validates both paths, including a write test on the `myprojects` folder.
+Credentials are optional, but a password without a username is rejected. The
+GUI saves the Steam password to Windows Credential Manager and only falls back
+to plain text in `config.toml` if the credential store rejects it. **Test
+configuration** checks completeness and path validity; it does not perform a
+live Steam login.
+
+Only one GUI instance runs per session. Launching it again focuses the open
+window instead of starting a second copy. A restored window that would open
+entirely off-screen is moved back onto the primary monitor.
+
+The window size, position, theme choice, queue, and history are remembered in:
+
+```text
+%APPDATA%\wallpaper-workshop-gui\data\app.ron
+```
+
+Queue entries that were active when the app closed are restored as cancelled so
+they cannot silently resume. Closing the window with active downloads asks the
+worker to stop and waits briefly for cleanup.
+
+## Using the CLI
+
+```text
+wallpaper-workshop-installer [OPTIONS]
+
+OPTIONS:
+    -c, --config <PATH>      Use a specific config.toml instead of the default
+    -u, --username <NAME>    Steam username (overrides config.toml)
+    -p, --password <PASS>    Steam password (overrides config.toml)
+    -h, --help               Print help
+    -V, --version            Print the version
+```
+
+At the prompt, paste a full Workshop URL or a numeric published-file ID. Type
+`exit`, `quit`, or `q` to stop. The CLI inherits the terminal's stdin, so it can
+answer DepotDownloaderMod's interactive password and Steam Guard prompts.
+
+Passing `--password` on the command line can expose it to other local processes.
+Prefer the interactive prompt or a protected `config.toml`.
+
+## Configuration
+
+The CLI and GUI look for `config.toml` in this order:
+
+1. `config.toml` in the current working directory.
+2. `config.toml` next to the executable.
+3. Up to three parent folders of the executable (development convenience).
+
+On first run a commented template is created with an empty `myprojects_path`,
+but an existing file is never overwritten. Set the path to your own Wallpaper
+Engine library; relative paths inside the file are resolved from the folder that
+contains `config.toml`.
+
+```toml
+# Path to DepotDownloaderMod.exe.
+depot_downloader_path = "DepotDownloaderMod/DepotDownloaderMod.exe"
+
+# Wallpaper Engine's user project directory.
+myprojects_path = "D:/SteamLibrary/steamapps/common/wallpaper_engine/projects/myprojects"
+
+# Optional Steam credentials. Leave commented out to be prompted by the CLI.
+# username = "your_steam_username"
+# password = "your_steam_password"
+```
+
+The GUI preserves comments and formatting around the fields it writes, and
+validates the resolved paths before saving.
+
+## How an install works
+
+1. DepotDownloaderMod is started for app `431960` with the requested Workshop
+   published-file ID and a temporary staging directory.
+2. Progress lines are parsed by the shared backend and surfaced as progress
+   events.
+3. The downloaded folder is located by its `project.json`.
+4. The title is read from `project.json` for the folder name, queue card, and
+   history entry.
+5. The project is copied to `myprojects\<title>_<workshop-id>\`, replacing an
+   existing folder with the same name. The CLI and GUI use the same name.
+
+Downloads are processed one at a time.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| `AccessDenied` or depot errors | Sign in with an account that owns Wallpaper Engine. |
+| Steam Guard prompt / login failure | The GUI pipes the configured password, but it cannot answer Steam Guard prompts. Use the CLI for that account, or choose an account that can sign in without a prompt. |
+| "Could not open folder" | The configured or recorded path no longer exists. Fix it in Settings or History. |
+| Settings will not save | Both configured paths must exist and point at the downloader executable and `myprojects` directory. |
+| Wrong `config.toml` used | Start the program from the folder containing the intended file, or use `--config <PATH>` with the CLI. |
+
+Never commit `config.toml`; it is gitignored for that reason. The GUI stores the
+Steam password in Windows Credential Manager. If the credential store is
+unavailable it falls back to plain text in `config.toml`, so treat that file as
+a secret either way. The GUI feeds the password to the downloader over stdin,
+not as a command-line argument, so it does not appear in the process list, and
+it never writes passwords to the activity log.
+
+## Project layout
+
+```text
+.
+├─ Cargo.toml                 # Workspace + CLI/library package
+├─ config.toml                # Shared runtime configuration
+├─ src/
+│  ├─ lib.rs                  # Shared backend modules
+│  ├─ main.rs                 # CLI binary
+│  ├─ config.rs               # Shared config read/save/template logic
+│  ├─ credentials.rs          # Windows Credential Manager password storage
+│  ├─ downloader.rs           # DepotDownloaderMod process + progress/errors
+│  ├─ installer.rs            # project.json discovery and installation
+│  ├─ local_steam.rs          # Local Steam library diagnostics
+│  └─ workshop.rs             # URL/ID parsing and validation
+├─ gui/
+│  ├─ Cargo.toml
+│  └─ src/
+│     ├─ main.rs              # eframe entry point
+│     ├─ app.rs               # App state, queue orchestration, persistence
+│     ├─ bridge.rs            # Download worker thread, events, cancellation
+│     ├─ single_instance.rs   # One GUI instance; second launch focuses it
+│     ├─ model.rs             # Queue/history/settings/theme model
+│     ├─ errors.rs            # Friendly error mapping
+│     ├─ theme.rs             # Dark/light palettes and egui style
+│     └─ ui/                  # Header, tabs, cards, logs, toasts, settings
+└─ DepotDownloaderMod/        # Downloader executable and its runtime files
+```
+
+## Development checks
+
+```powershell
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release --workspace
+```
+
+GitHub Actions runs the same four commands on every push and pull request.
+Pushing a `v*` tag builds a release zip with both binaries and the license
+files. Put `DepotDownloaderMod.exe` and its files in a `DepotDownloaderMod`
+folder next to the executables, or point `depot_downloader_path` at an existing
+copy.
+
+## Credits
+
+See [CREDITS.md](CREDITS.md). If you redistribute this project or ship a
+derivative, keep `LICENSE` and `CREDITS.md`, and name this project and its
+author in your README or about screen.
+
+## License
+
+MIT. See [LICENSE](LICENSE). The release package also contains third-party
+binaries under their own licenses; see [THIRD_PARTY.md](THIRD_PARTY.md).
