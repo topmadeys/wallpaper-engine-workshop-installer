@@ -36,19 +36,12 @@ pub fn show(ui: &mut Ui, state: HeaderState<'_>, palette: &Palette) -> Option<He
             });
 
         ui.add_space(2.0);
-        ui.vertical(|ui| {
-            ui.label(
-                RichText::new("Wallpaper Workshop")
-                    .size(18.0)
-                    .strong()
-                    .color(palette.text),
-            );
-            ui.label(
-                RichText::new("Steam Workshop for Wallpaper Engine")
-                    .size(11.5)
-                    .color(palette.muted),
-            );
-        });
+        ui.label(
+            RichText::new("Wallpaper Workshop")
+                .size(18.0)
+                .strong()
+                .color(palette.text),
+        );
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui.button("Settings").clicked() {

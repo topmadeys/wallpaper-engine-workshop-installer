@@ -165,6 +165,13 @@ pub fn install_fonts(context: &egui::Context) {
             "C:\\Windows\\Fonts\\consola.ttf",
             egui::FontFamily::Monospace,
         ),
+        // Workshop titles are frequently Chinese, Japanese, or Korean. Without
+        // a CJK face those names render as empty boxes.
+        (
+            "microsoft-yahei",
+            "C:\\Windows\\Fonts\\msyh.ttc",
+            egui::FontFamily::Proportional,
+        ),
     ];
 
     for (name, path, family) in candidates {

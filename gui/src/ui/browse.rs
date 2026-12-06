@@ -45,16 +45,6 @@ pub fn show(ui: &mut egui::Ui, view: BrowseView<'_>, palette: &Palette) -> Optio
             }
         });
 
-        ui.label(
-            RichText::new(
-                "Opens the Steam Workshop for Wallpaper Engine inside a \
-                 WebView2 window. Click any wallpaper to queue it instantly - \
-                 no copy-paste needed.",
-            )
-            .size(11.5)
-            .color(palette.muted),
-        );
-
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if view.browser_open {
@@ -81,14 +71,6 @@ pub fn show(ui: &mut egui::Ui, view: BrowseView<'_>, palette: &Palette) -> Optio
                     action = Some(BrowseAction::OpenBrowser);
                 }
             }
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new("Requires WebView2 (pre-installed on Win 10/11)")
-                        .size(10.5)
-                        .color(palette.muted),
-                );
-            });
         });
     });
 
@@ -138,34 +120,6 @@ pub fn show(ui: &mut egui::Ui, view: BrowseView<'_>, palette: &Palette) -> Optio
         }
 
         ui.add_space(6.0);
-    }
-
-    // ── How-to hint ───────────────────────────────────────────────────────
-    if !view.browser_open && view.pending_ids.is_empty() {
-        Frame::new()
-            .fill(palette.panel)
-            .stroke(Stroke::new(1.0_f32, palette.border))
-            .corner_radius(egui::CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(16, 12))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new("How it works")
-                        .size(12.5)
-                        .strong()
-                        .color(palette.text),
-                );
-                ui.add_space(4.0);
-                for step in [
-                    "1. Click \"Open Workshop Browser\" above.",
-                    "2. Browse or search for a wallpaper in the new window.",
-                    "3. Click any wallpaper's title or thumbnail.",
-                    "4. The ID appears here automatically - click Install.",
-                    "5. Download starts in the Queue tab.",
-                ] {
-                    ui.label(RichText::new(step).size(11.5).color(palette.muted));
-                }
-            });
     }
 
     // ── Recently installed reference ──────────────────────────────────────
