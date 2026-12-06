@@ -10,6 +10,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -17,6 +18,8 @@ use colored::Colorize;
 use wallpaper_workshop_installer::config::AppConfig;
 use wallpaper_workshop_installer::downloader::{Credentials, Downloader};
 use wallpaper_workshop_installer::{config, downloader, installer, local_steam, workshop};
+
+mod logging;
 
 const PROGRAM_NAME: &str = "Wallpaper Workshop Installer";
 
@@ -28,6 +31,7 @@ fn main() {
 }
 
 fn run() -> Result<()> {
+    logging::init(Path::new("."));
     let arguments = CliArguments::parse(std::env::args().skip(1))?;
 
     if arguments.help {
@@ -241,7 +245,11 @@ fn download_and_install(
         "step".cyan(),
         "Downloading with DepotDownloaderMod".yellow()
     );
-    downloader.download(workshop_id, staging, credentials)?;
+    let options = downloader::DownloadOptions {
+        observer: Some(Arc::new(logging::FileObserver)),
+        ..Default::default()
+    };
+    downloader.download_with_options(workshop_id, staging, credentials, &options)?;
 
     println!("    {} {}", "step".cyan(), "Reading project.json".yellow());
     let project_json = installer::find_project_json(staging, workshop_id)?;
@@ -271,6 +279,11 @@ fn download_and_install(
     );
 
     installer::install(project_directory, &target)?;
+    logging::out(&format!(
+        "installed {} -> {}",
+        display_title,
+        target.display()
+    ));
     Ok((display_title, target))
 }
 
@@ -370,12 +383,15 @@ NOTES:
 
 fn print_error_chain(error: &anyhow::Error) {
     eprintln!("{} {}", "ERROR:".red().bold(), error);
+    logging::err(&format!("ERROR: {error}"));
 
     let mut causes = error.chain().skip(1).peekable();
     if causes.peek().is_some() {
         eprintln!("{}", "Caused by:".yellow().bold());
+        logging::err("Caused by:");
         for cause in causes {
             eprintln!("  {} {cause}", "-".yellow());
+            logging::err(&format!("  {cause}"));
         }
     }
 }

@@ -106,6 +106,12 @@ Queue entries that were active when the app closed are restored as cancelled so
 they cannot silently resume. Closing the window with active downloads asks the
 worker to stop and waits briefly for cleanup.
 
+## Run logs
+
+The CLI appends downloader output to `out.txt` and errors to `err.txt` in the
+working directory, creating both on first run. Bare progress percentages are
+skipped so the logs stay readable. Both files are gitignored.
+
 ## Using the CLI
 
 ```text
