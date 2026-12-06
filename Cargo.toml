@@ -19,6 +19,9 @@ members = ["gui"]
 default-members = [".", "gui"]
 resolver = "2"
 
+[build-dependencies]
+embed-resource = "2.5"
+
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
 

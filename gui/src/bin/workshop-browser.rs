@@ -68,7 +68,15 @@ impl ApplicationHandler<()> for BrowserApp {
             }
         };
 
-        let webview = WebViewBuilder::new()
+        // Keep WebView2's profile out of the install folder.
+        let data_dir = std::env::var_os("LOCALAPPDATA")
+            .map(|base| std::path::PathBuf::from(base).join("wallpaper-workshop").join("WebView2"));
+        if let Some(dir) = &data_dir {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut context = wry::WebContext::new(data_dir);
+
+        let webview = WebViewBuilder::new_with_web_context(&mut context)
             .with_url(WORKSHOP_URL)
             .with_navigation_handler(|url| {
                 if let Some(id) = workshop::item_id_from_url(&url) {

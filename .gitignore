@@ -6,3 +6,4 @@ Cargo.lock.bak
 /err.txt
 /out.txt
 /OpenCode-Unlimited/
+*.WebView2/

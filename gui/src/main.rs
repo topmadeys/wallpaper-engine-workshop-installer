@@ -19,11 +19,24 @@ fn main() -> eframe::Result<()> {
     };
     let focus = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
+    let icon = image::load_from_memory(include_bytes!("../../logo.png"))
+        .ok()
+        .map(|image| {
+            let rgba = image.to_rgba8();
+            let (width, height) = rgba.dimensions();
+            egui::IconData {
+                rgba: rgba.into_raw(),
+                width,
+                height,
+            }
+        });
+
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1120.0, 780.0])
             .with_min_inner_size([860.0, 640.0])
             .with_title("Wallpaper Workshop")
+            .with_icon(icon.unwrap_or_default())
             .with_clamp_size_to_monitor_size(true)
             .with_window_level(egui::WindowLevel::Normal),
         persist_window: true,

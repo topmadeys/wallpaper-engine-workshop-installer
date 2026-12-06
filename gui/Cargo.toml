@@ -15,11 +15,15 @@ path = "src/main.rs"
 name = "wallpaper-workshop-browser"
 path = "src/bin/workshop-browser.rs"
 
+[build-dependencies]
+embed-resource = "2.5"
+
 [dependencies]
 wallpaper-workshop-installer = { path = ".." }
 anyhow = "1.0"
 eframe = { version = "0.31.1", features = ["persistence"] }
 egui = "0.31.1"
+image = { version = "0.25", default-features = false, features = ["png"] }
 serde = { version = "1.0", features = ["derive"] }
 wry = "0.57"
 winit = "0.30"
