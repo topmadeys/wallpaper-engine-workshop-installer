@@ -15,6 +15,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      - name: Check version matches tag
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}".TrimStart("v")
+          foreach ($file in "Cargo.toml", "cli/Cargo.toml", "gui/Cargo.toml") {
+            $version = (Select-String -Path $file -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+            if ($version -ne $tag) {
+              throw "$file version $version does not match tag ${{ github.ref_name }}"
+            }
+          }
+
+      - name: Check formatting, lints, and tests
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
       - name: Build
         run: cargo build --release --workspace
 
@@ -22,9 +39,14 @@ jobs:
         shell: pwsh
         env:
           DDM_VERSION: DepotDownloaderMod_3.4.0.2
+          DDM_SHA256: 650b5170977178f56167e383fbee82d29416e8598cfd3ef4ca53de1af02417ac
         run: |
           $url = "https://github.com/SteamAutoCracks/DepotDownloaderMod/releases/download/$env:DDM_VERSION/Release.rar"
           Invoke-WebRequest -Uri $url -OutFile ddm.rar
+          $hash = (Get-FileHash ddm.rar -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:DDM_SHA256) {
+            throw "DepotDownloaderMod archive hash mismatch: expected $env:DDM_SHA256, got $hash"
+          }
           New-Item -ItemType Directory ddm | Out-Null
           tar -xf ddm.rar -C ddm
           New-Item -ItemType Directory DepotDownloaderMod -Force | Out-Null

@@ -249,6 +249,12 @@ pub fn install_target(myprojects: &Path, title: &str, workshop_id: &str) -> Path
     myprojects.join(format!("{}_{}", sanitize_title(title), workshop_id))
 }
 
+/// Title used when project.json has no usable title. Both frontends call this
+/// so the same workshop item always becomes the same folder name.
+pub fn fallback_title(workshop_id: &str) -> String {
+    format!("Workshop item {workshop_id}")
+}
+
 /// Installs a staged project folder as `target`.
 ///
 /// The new copy is completed in a temporary sibling first. Only then is an
@@ -290,7 +296,32 @@ pub fn install(project_directory: &Path, target: &Path) -> Result<()> {
         return Err(error);
     }
 
-    if target.exists() {
+    if let Err(error) = swap_into_place(&staged, target) {
+        let _ = fs::remove_dir_all(&staged);
+        return Err(error);
+    }
+
+    Ok(())
+}
+
+/// Moves the completed copy into place. An existing installation is first
+/// renamed aside, so a failed final rename can restore it instead of leaving
+/// the user without a wallpaper.
+fn swap_into_place(staged: &Path, target: &Path) -> Result<()> {
+    let parent = target.parent().with_context(|| {
+        format!(
+            "installation target `{}` has no parent directory",
+            target.display()
+        )
+    })?;
+    let folder_name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| FALLBACK_TITLE.to_string());
+    let backup = parent.join(format!(".{folder_name}.replaced-{}", std::process::id()));
+
+    let existed = fs::symlink_metadata(target).is_ok();
+    if existed {
         println!(
             "{}",
             format!(
@@ -299,19 +330,36 @@ pub fn install(project_directory: &Path, target: &Path) -> Result<()> {
             )
             .yellow()
         );
-        if let Err(error) = remove_existing_target(target) {
-            let _ = fs::remove_dir_all(&staged);
-            return Err(error);
-        }
+        let _ = fs::remove_dir_all(&backup);
+        let _ = fs::remove_file(&backup);
+        fs::rename(target, &backup).with_context(|| {
+            format!(
+                "could not move the existing installation `{}` aside",
+                target.display()
+            )
+        })?;
     }
 
-    fs::rename(&staged, target).with_context(|| {
-        format!(
-            "could not move the completed installation `{}` into place at `{}`",
-            staged.display(),
-            target.display()
-        )
-    })
+    match fs::rename(staged, target) {
+        Ok(()) => {
+            if existed {
+                let _ = remove_existing_target(&backup);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if existed {
+                let _ = fs::rename(&backup, target);
+            }
+            Err(error).with_context(|| {
+                format!(
+                    "could not move the completed installation `{}` into place at `{}`",
+                    staged.display(),
+                    target.display()
+                )
+            })
+        }
+    }
 }
 
 /// Removes half-written install folders left by a killed process. A day is old
@@ -607,6 +655,26 @@ mod tests {
         );
         assert!(!target.join("old.txt").exists());
         assert!(!source.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_swap_restores_the_existing_installation() {
+        let root = unique_temp_path("swap");
+        let target = root.join("Sunset_123");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("old.txt"), "old").unwrap();
+
+        // A missing staged folder makes the final rename fail after the old
+        // folder was moved aside.
+        let result = swap_into_place(&root.join("missing-stage"), &target);
+
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(target.join("old.txt")).unwrap(), "old");
+        assert!(!root
+            .join(format!(".Sunset_123.replaced-{}", std::process::id()))
+            .exists());
 
         let _ = fs::remove_dir_all(&root);
     }

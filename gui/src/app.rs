@@ -7,6 +7,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use eframe::egui;
@@ -32,6 +33,10 @@ use crate::ui::{
 use crate::updater::{self, UpdateEvent, UpdateInfo, UpdateState};
 use crate::workshop_browser::{self, BrowserHandle};
 
+/// A background myprojects scan: generation plus the receiver that carries
+/// the result back to the UI thread.
+type InstalledScan = (u64, mpsc::Receiver<Result<Vec<InstalledItem>, String>>);
+
 struct SteamGuardPrompt {
     job_id: u64,
     workshop_id: String,
@@ -50,6 +55,8 @@ pub struct App {
     installed_loaded_for: Option<PathBuf>,
     installed_error: Option<String>,
     installed_delete_confirm: Option<PathBuf>,
+    installed_generation: u64,
+    installed_scan: Option<InstalledScan>,
     update_events: mpsc::Receiver<UpdateEvent>,
     update_sender: mpsc::Sender<UpdateEvent>,
     update_info: Option<UpdateInfo>,
@@ -63,6 +70,7 @@ pub struct App {
     logo: egui::TextureHandle,
     config_path: PathBuf,
     config: Option<AppConfig>,
+    shared_config: Arc<Mutex<Option<AppConfig>>>,
     config_file: ConfigFile,
     config_error: Option<FriendlyError>,
 
@@ -129,7 +137,8 @@ impl App {
         let loaded = load_configuration(&config_path);
         let settings = SettingsDraft::from_config_file(&loaded.file);
 
-        let bridge = Bridge::new(cc.egui_ctx.clone());
+        let shared_config = Arc::new(Mutex::new(loaded.resolved.clone()));
+        let bridge = Bridge::new(cc.egui_ctx.clone(), Arc::clone(&shared_config));
         let bridge_error = bridge.startup_error().map(str::to_string);
         let theme_preference = persisted.theme;
         let theme = theme_preference.resolve(cc.egui_ctx.system_theme());
@@ -152,6 +161,8 @@ impl App {
             installed_loaded_for: None,
             installed_error: None,
             installed_delete_confirm: None,
+            installed_generation: 0,
+            installed_scan: None,
             update_events,
             update_sender,
             update_info: None,
@@ -165,6 +176,7 @@ impl App {
             logo,
             config_path,
             config: loaded.resolved,
+            shared_config,
             config_file: loaded.file,
             config_error: loaded.error,
             settings: settings.clone(),
@@ -261,6 +273,7 @@ impl App {
 
         theme::apply(&cc.egui_ctx, app.theme);
         app.applied_theme = Some(app.theme);
+        updater::cleanup_stale_stages();
         app.refresh_installed();
 
         app
@@ -335,19 +348,29 @@ impl App {
         );
     }
 
+    /// Keeps the background worker's copy of the configuration in step with
+    /// the UI. Queued jobs read it when they start, so later edits apply.
+    fn set_config(&mut self, config: Option<AppConfig>) {
+        match self.shared_config.lock() {
+            Ok(mut guard) => *guard = config.clone(),
+            Err(poisoned) => *poisoned.into_inner() = config.clone(),
+        }
+        self.config = config;
+    }
+
     fn refresh_resolved_config(&mut self) -> Result<AppConfig, FriendlyError> {
         match config::read_file(&self.config_path) {
             Ok(file) => {
                 self.config_file = file.clone();
                 match resolve_config_file(&file, &self.config_path) {
                     Ok(resolved) => {
-                        self.config = Some(resolved.clone());
+                        self.set_config(Some(resolved.clone()));
                         self.config_error = None;
                         Ok(resolved)
                     }
                     Err(error) => {
                         let friendly = friendly_anyhow(&error);
-                        self.config = None;
+                        self.set_config(None);
                         self.config_error = Some(friendly.clone());
                         Err(friendly)
                     }
@@ -355,7 +378,7 @@ impl App {
             }
             Err(error) => {
                 let friendly = friendly_anyhow(&error);
-                self.config = None;
+                self.set_config(None);
                 self.config_error = Some(friendly.clone());
                 Err(friendly)
             }
@@ -384,14 +407,11 @@ impl App {
             return 0;
         }
 
-        let config = match self.refresh_resolved_config() {
-            Ok(config) => config,
-            Err(error) => {
-                self.tab = Tab::Settings;
-                self.show_error_toast(&error, Some(ToastAction::OpenSettings));
-                return 0;
-            }
-        };
+        if let Err(error) = self.refresh_resolved_config() {
+            self.tab = Tab::Settings;
+            self.show_error_toast(&error, Some(ToastAction::OpenSettings));
+            return 0;
+        }
 
         let mut added = 0_usize;
         let mut duplicates = 0_usize;
@@ -438,7 +458,6 @@ impl App {
             let request = JobRequest {
                 job_id,
                 workshop_id: workshop_id.clone(),
-                config: config.clone(),
                 cancel,
                 stdin_lines: Arc::new(Mutex::new(stdin_receiver)),
             };
@@ -545,14 +564,11 @@ impl App {
         }
 
         let workshop_id = self.queue[index].workshop_id.clone();
-        let config = match self.refresh_resolved_config() {
-            Ok(config) => config,
-            Err(error) => {
-                self.tab = Tab::Settings;
-                self.show_error_toast(&error, Some(ToastAction::OpenSettings));
-                return;
-            }
-        };
+        if let Err(error) = self.refresh_resolved_config() {
+            self.tab = Tab::Settings;
+            self.show_error_toast(&error, Some(ToastAction::OpenSettings));
+            return;
+        }
 
         let cancel = Arc::new(AtomicBool::new(false));
         let (stdin_sender, stdin_receiver) = mpsc::channel();
@@ -572,7 +588,6 @@ impl App {
         let request = JobRequest {
             job_id,
             workshop_id: workshop_id.clone(),
-            config,
             cancel,
             stdin_lines: Arc::new(Mutex::new(stdin_receiver)),
         };
@@ -921,9 +936,16 @@ impl App {
 
         if self.closing {
             let still_active = self.queue.iter().any(|item| item.status.is_active());
+            // An install is already moving files. Killing the process in the
+            // middle of that swap can leave the user without a wallpaper, so
+            // never force a close until the worker reports done.
+            let installing = self
+                .queue
+                .iter()
+                .any(|item| item.status == QueueStatus::Installing);
             let elapsed = context.input(|input| input.time) - self.close_started_at.unwrap_or(0.0);
 
-            if still_active && elapsed < 6.0 {
+            if installing || (still_active && elapsed < 6.0) {
                 context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             } else {
                 context.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1150,6 +1172,50 @@ impl App {
         }
     }
 
+    fn forget_saved_password(&mut self) {
+        let username = self.settings.username.trim().to_string();
+        if username.is_empty() {
+            return;
+        }
+
+        match credentials::delete_password(&username) {
+            Ok(()) => self.push_log(
+                LogLevel::Success,
+                "Settings",
+                "Removed the saved password from Windows Credential Manager.",
+            ),
+            Err(error) => self.push_log(
+                LogLevel::Warning,
+                "Settings",
+                format!("Could not remove the saved password: {error:#}"),
+            ),
+        }
+
+        // A password that fell back to config.toml must go too, or the next
+        // download would find it again.
+        let mut file = self.config_file.clone();
+        file.password = None;
+        match config::save_file(&self.config_path, &file) {
+            Ok(()) => {
+                self.config_file = file;
+                self.settings.password.clear();
+                self.saved_settings.password.clear();
+                match self.refresh_resolved_config() {
+                    Ok(_) => {
+                        self.push_toast(
+                            ToastKind::Success,
+                            "Saved password removed",
+                            "The next download will ask for the password again.",
+                            None,
+                        );
+                    }
+                    Err(error) => self.show_error_toast(&error, Some(ToastAction::OpenSettings)),
+                }
+            }
+            Err(error) => self.show_error_toast(&friendly_anyhow(&error), None),
+        }
+    }
+
     fn handle_settings_action(&mut self, action: settings::SettingsAction) {
         match action {
             settings::SettingsAction::Save => self.save_settings(),
@@ -1163,6 +1229,7 @@ impl App {
             settings::SettingsAction::OpenConfig => self.open_config_file(),
             settings::SettingsAction::PickDepot => self.pick_depot_executable(),
             settings::SettingsAction::PickProjects => self.pick_myprojects_folder(),
+            settings::SettingsAction::ForgetPassword => self.forget_saved_password(),
         }
     }
 
@@ -1328,7 +1395,7 @@ impl App {
                     self.settings.password = typed_password.unwrap_or_default();
                     self.saved_settings = self.settings.clone();
                 }
-                self.config = Some(resolved);
+                self.set_config(Some(resolved));
                 self.config_error = None;
                 self.settings_test = TestState::Ok(
                     "Settings saved and paths validated. New downloads use them immediately."
@@ -1366,7 +1433,7 @@ impl App {
 
                 match resolve_config_file(&file, &self.config_path) {
                     Ok(resolved) => {
-                        self.config = Some(resolved);
+                        self.set_config(Some(resolved));
                         self.config_error = None;
                         self.push_log(
                             LogLevel::Success,
@@ -1379,7 +1446,7 @@ impl App {
                     }
                     Err(error) => {
                         let friendly = friendly_anyhow(&error);
-                        self.config = None;
+                        self.set_config(None);
                         self.config_error = Some(friendly);
                         self.push_log(
                             LogLevel::Warning,
@@ -1449,27 +1516,57 @@ impl App {
             .map(|config| config.myprojects_path.clone())
             .filter(|path| !path.as_os_str().is_empty());
 
+        if self.installed_root != root {
+            self.installed_previews.clear();
+            self.installed_items.clear();
+        }
         self.installed_root = root.clone();
-        self.installed_previews.clear();
-        self.installed_items.clear();
         self.installed_error = None;
+        self.installed_generation = self.installed_generation.wrapping_add(1);
+        let generation = self.installed_generation;
 
+        // A large myprojects folder takes seconds to walk, so the scan runs on
+        // a worker and the tiles refresh when it reports back.
         match root {
-            Some(root) => match installed::scan(&root) {
-                Ok(items) => {
-                    self.installed_items = items;
-                }
-                Err(error) => {
-                    self.installed_error = Some(error);
-                }
-            },
+            Some(root) => {
+                let (sender, receiver) = mpsc::channel();
+                thread::spawn(move || {
+                    let _ = sender.send(installed::scan(&root));
+                });
+                self.installed_scan = Some((generation, receiver));
+            }
             None => {
+                self.installed_scan = None;
+                self.installed_items.clear();
                 self.installed_error =
                     Some("Set the myprojects folder in Settings first.".to_string());
             }
         }
 
         self.installed_loaded_for = self.installed_root.clone();
+    }
+
+    fn poll_installed_scan(&mut self) {
+        let Some((generation, receiver)) = &self.installed_scan else {
+            return;
+        };
+        let generation = *generation;
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.installed_scan = None;
+                return;
+            }
+        };
+        self.installed_scan = None;
+        if generation != self.installed_generation {
+            return;
+        }
+        match result {
+            Ok(items) => self.installed_items = items,
+            Err(error) => self.installed_error = Some(error),
+        }
     }
 
     fn ensure_installed_loaded(&mut self) {
@@ -2169,6 +2266,16 @@ impl App {
     }
 
     fn install_downloaded_update(&mut self, info: &UpdateInfo) {
+        // The browser is the same exe running as a child. Windows locks a
+        // running exe, so it must be closed before the helper replaces it.
+        if let Some(browser) = self.browser.take() {
+            browser.close();
+            self.push_log(
+                LogLevel::Info,
+                "Update",
+                "Closed the Workshop browser for the update.",
+            );
+        }
         match updater::apply_update(&info.version) {
             Ok(()) => {
                 self.push_log(
@@ -2589,6 +2696,11 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_installed_scan();
+        if self.installed_scan.is_some() {
+            context.request_repaint_after(Duration::from_millis(120));
+        }
+
         if self.applied_theme != Some(self.theme) {
             theme::apply(context, self.theme);
             self.applied_theme = Some(self.theme);

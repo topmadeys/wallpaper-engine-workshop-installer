@@ -100,9 +100,28 @@ fn safe_preview_path(project_directory: &Path, preview: &str) -> Option<PathBuf>
 }
 
 /// Loads and center-crops a preview into a square texture.
+///
+/// Preview paths come from downloaded Workshop content, so cap both the file
+/// size and the decoded dimensions before allocating anything.
 pub fn load_preview_texture(context: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {
+    const MAX_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
+    const MAX_PREVIEW_DIMENSION: u32 = 8192;
+
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_PREVIEW_BYTES {
+        return None;
+    }
+
     let bytes = fs::read(path).ok()?;
-    let image = image::load_from_memory(&bytes).ok()?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_PREVIEW_DIMENSION);
+    limits.max_image_height = Some(MAX_PREVIEW_DIMENSION);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().ok()?;
     let image = image.resize_to_fill(256, 256, image::imageops::FilterType::Triangle);
     let rgba = image.to_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];

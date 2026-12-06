@@ -25,6 +25,26 @@ pub fn stored_password(username: &str) -> Option<String> {
     }
 }
 
+/// Removes the stored password for a Steam account. Missing entries succeed.
+pub fn delete_password(username: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let entry = keyring::Entry::new(SERVICE, username)
+            .context("could not open Windows Credential Manager")?;
+        match entry.delete_credential() {
+            Ok(()) => Ok(()),
+            Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(error)
+                .context("could not remove the Steam password from Windows Credential Manager"),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = username;
+        anyhow::bail!("credential storage is only implemented on Windows");
+    }
+}
+
 /// Stores the password for a Steam account in the OS credential store.
 pub fn save_password(username: &str, password: &str) -> Result<()> {
     #[cfg(windows)]

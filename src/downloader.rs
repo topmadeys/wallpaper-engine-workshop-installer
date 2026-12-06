@@ -149,22 +149,6 @@ impl Downloader {
         }
     }
 
-    /// Downloads one published workshop file into `staging` using the CLI
-    /// defaults: inherited stdin and console echo.
-    pub fn download(
-        &self,
-        workshop_id: &str,
-        staging: &Path,
-        credentials: &Credentials,
-    ) -> Result<()> {
-        self.download_with_options(
-            workshop_id,
-            staging,
-            credentials,
-            &DownloadOptions::default(),
-        )
-    }
-
     /// Downloads one published workshop file into `staging`.
     ///
     /// stdout and stderr are pumped by dedicated threads so long downloads
@@ -190,14 +174,14 @@ impl Downloader {
             )
         })?;
 
-        // The GUI has no console, so a configured password is fed through
-        // stdin instead of the command line, where any local process can read
-        // it from the child's arguments. Steam Guard codes use the same pipe.
+        // A configured password is always fed through stdin instead of the
+        // command line, where any local process can read it from the child's
+        // arguments. Steam Guard codes use the same pipe.
         //
         // A Steam Guard code only makes sense after the password line. With no
         // password the downloader would read the code as the password, so the
         // pipe stays closed and the login fails fast instead.
-        let stdin_piped = !options.interactive_stdin && credentials.password.is_some();
+        let stdin_piped = credentials.password.is_some();
 
         let mut command = Command::new(&self.executable);
         command
@@ -207,10 +191,10 @@ impl Downloader {
             .arg(workshop_id)
             .arg("-dir")
             .arg(staging)
-            .stdin(if options.interactive_stdin {
-                Stdio::inherit()
-            } else if stdin_piped {
+            .stdin(if stdin_piped {
                 Stdio::piped()
+            } else if options.interactive_stdin {
+                Stdio::inherit()
             } else {
                 Stdio::null()
             })
@@ -226,9 +210,6 @@ impl Downloader {
 
         if let Some(username) = &credentials.username {
             command.arg("-username").arg(username);
-        }
-        if let Some(password) = credentials.password.as_deref().filter(|_| !stdin_piped) {
-            command.arg("-password").arg(password);
         }
 
         // Run from DepotDownloaderMod's own directory so its .NET dependencies
@@ -251,10 +232,28 @@ impl Downloader {
             if let Some(mut stdin) = child.stdin.take() {
                 let password = credentials.password.clone();
                 let lines = options.stdin_lines.clone();
+                let interactive = options.interactive_stdin;
                 thread::spawn(move || {
                     if let Some(password) = password {
                         let _ = stdin.write_all(password.as_bytes());
                         let _ = stdin.write_all(b"\n");
+                    }
+
+                    // The CLI still needs to answer Steam Guard prompts typed
+                    // by the user, so forward this process's stdin lines.
+                    if interactive {
+                        let mut input = String::new();
+                        loop {
+                            input.clear();
+                            match io::stdin().read_line(&mut input) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {}
+                            }
+                            if stdin.write_all(input.as_bytes()).is_err() {
+                                break;
+                            }
+                        }
+                        return;
                     }
 
                     let Some(lines) = lines else {

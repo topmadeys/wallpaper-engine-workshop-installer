@@ -2,7 +2,7 @@
 //! then exits. The TCP socket is only a local handshake; it never leaves the
 //! machine and does not carry data.
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -23,20 +23,34 @@ pub fn claim() -> Instance {
     match TcpListener::bind(("127.0.0.1", PORT)) {
         Ok(listener) => Instance::Primary(listener),
         Err(_) => {
-            if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", PORT)) {
-                let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
-                let _ = stream.write_all(b"focus\n");
-                Instance::Secondary
-            } else {
-                // The port is owned by something that is not accepting
-                // connections. Start, but skip the guard instead of blocking.
-                match TcpListener::bind(("127.0.0.1", 0)) {
-                    Ok(listener) => Instance::Primary(listener),
-                    Err(_) => Instance::Secondary,
-                }
+            // Only treat the running server as our window when it answers with
+            // the expected reply; another program may hold the port instead.
+            if ask_existing_instance() {
+                return Instance::Secondary;
+            }
+            // The port is owned by something that is not our GUI. Start, but
+            // skip the guard instead of blocking.
+            match TcpListener::bind(("127.0.0.1", 0)) {
+                Ok(listener) => Instance::Primary(listener),
+                Err(_) => Instance::Secondary,
             }
         }
     }
+}
+
+/// Asks the process holding the port to focus its window. Returns true only
+/// when it answers with the expected line.
+fn ask_existing_instance() -> bool {
+    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", PORT)) else {
+        return false;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    if stream.write_all(b"focus\n").is_err() {
+        return false;
+    }
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply).is_ok() && reply.trim() == "wallpaper-workshop"
 }
 
 /// Accepts focus requests until the process exits.

@@ -1,8 +1,8 @@
 //! Background download/install worker and the event bridge to the GUI.
 //!
-//! Downloads are run sequentially on a dedicated thread with a small Tokio
-//! runtime. The UI never blocks on filesystem or process work, and it receives
-//! typed events instead of scraping the CLI's console output.
+//! Downloads are run sequentially on a dedicated worker thread. The UI never
+//! blocks on filesystem or process work, and it receives typed events instead
+//! of scraping the CLI's console output.
 
 use std::fs;
 use std::path::PathBuf;
@@ -24,7 +24,6 @@ use crate::model::{FailureKind, FriendlyError, LogLevel, QueueStatus};
 pub struct JobRequest {
     pub job_id: u64,
     pub workshop_id: String,
-    pub config: AppConfig,
     pub cancel: Arc<AtomicBool>,
     /// Extra lines for DepotDownloaderMod's stdin, used for Steam Guard codes.
     pub stdin_lines: Arc<Mutex<Receiver<String>>>,
@@ -74,15 +73,16 @@ pub struct Bridge {
 }
 
 impl Bridge {
-    pub fn new(context: egui::Context) -> Self {
+    /// `config` is shared with the app so a job starts with the latest saved
+    /// settings, even when it was queued before the user edited them.
+    pub fn new(context: egui::Context, config: Arc<Mutex<Option<AppConfig>>>) -> Self {
         let (request_sender, request_receiver) = channel();
         let (event_sender, event_receiver) = channel();
 
-        // One dedicated thread runs jobs in order; std channels are unbounded,
-        // same as the previous async channel.
+        // One dedicated thread runs jobs in order; std channels are unbounded.
         let spawn_result = thread::Builder::new()
             .name("wallpaper-installer-worker".to_string())
-            .spawn(move || worker_loop(request_receiver, event_sender, context));
+            .spawn(move || worker_loop(request_receiver, event_sender, context, config));
 
         match spawn_result {
             Ok(worker) => Self {
@@ -142,6 +142,7 @@ fn worker_loop(
     requests: Receiver<JobRequest>,
     events: Sender<BridgeEvent>,
     context: egui::Context,
+    config: Arc<Mutex<Option<AppConfig>>>,
 ) {
     while let Ok(job) = requests.recv() {
         let job_id = job.job_id;
@@ -158,18 +159,47 @@ fn worker_loop(
             continue;
         }
 
-        run_job(job, &events, &context);
+        let config = match config.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        let Some(config) = config else {
+            emit(
+                &events,
+                &context,
+                BridgeEvent::Finished {
+                    job_id,
+                    outcome: JobOutcome::Failed {
+                        error: FriendlyError::new(
+                            FailureKind::Settings,
+                            "Check your settings",
+                            "The configuration is not valid. Set both paths in Settings.",
+                            Some("Open Settings and fix the highlighted fields.".to_string()),
+                        ),
+                    },
+                },
+            );
+            continue;
+        };
+
+        run_job(job, &config, &events, &context);
     }
 }
 
-fn run_job(job: JobRequest, events: &Sender<BridgeEvent>, context: &egui::Context) {
+fn run_job(
+    job: JobRequest,
+    config: &AppConfig,
+    events: &Sender<BridgeEvent>,
+    context: &egui::Context,
+) {
     let job_id = job.job_id;
-    let outcome = execute_job(&job, events, context);
+    let outcome = execute_job(&job, config, events, context);
     emit(events, context, BridgeEvent::Finished { job_id, outcome });
 }
 
 fn execute_job(
     job: &JobRequest,
+    config: &AppConfig,
     events: &Sender<BridgeEvent>,
     context: &egui::Context,
 ) -> JobOutcome {
@@ -202,26 +232,25 @@ fn execute_job(
         format!("Preparing workshop item #{workshop_id}"),
     );
 
-    if let Err(error) = job.config.validate() {
+    if let Err(error) = config.validate() {
         return JobOutcome::Failed {
             error: friendly_anyhow(&error),
         };
     }
 
-    let credentials =
-        match Credentials::new(job.config.username.clone(), job.config.password.clone()) {
-            Ok(credentials) => credentials,
-            Err(error) => {
-                return JobOutcome::Failed {
-                    error: FriendlyError::new(
-                        FailureKind::Settings,
-                        "Check your Steam credentials",
-                        format!("{error:#}"),
-                        Some("Open Settings and add a username before a password.".to_string()),
-                    ),
-                };
-            }
-        };
+    let credentials = match Credentials::new(config.username.clone(), config.password.clone()) {
+        Ok(credentials) => credentials,
+        Err(error) => {
+            return JobOutcome::Failed {
+                error: FriendlyError::new(
+                    FailureKind::Settings,
+                    "Check your Steam credentials",
+                    format!("{error:#}"),
+                    Some("Open Settings and add a username before a password.".to_string()),
+                ),
+            };
+        }
+    };
 
     let staging = match wallpaper_workshop_installer::downloader::staging_path(workshop_id) {
         Ok(path) => path,
@@ -268,8 +297,8 @@ fn execute_job(
         context.clone(),
     ));
     let downloader = Downloader::new(
-        job.config.depot_downloader_path.clone(),
-        local_steam::local_owner_note(&job.config.myprojects_path),
+        config.depot_downloader_path.clone(),
+        local_steam::local_owner_note(&config.myprojects_path),
     );
     let options = DownloadOptions {
         interactive_stdin: false,
@@ -323,7 +352,7 @@ fn execute_job(
 
     let title = match installer::read_title(&project_json) {
         Ok(Some(title)) if !title.trim().is_empty() => title,
-        Ok(_) => format!("Workshop item {workshop_id}"),
+        Ok(_) => installer::fallback_title(workshop_id),
         Err(error) => {
             log(
                 events,
@@ -332,7 +361,7 @@ fn execute_job(
                 "App",
                 format!("Could not read the wallpaper title; using a fallback name: {error:#}"),
             );
-            format!("Workshop item {workshop_id}")
+            installer::fallback_title(workshop_id)
         }
     };
 
@@ -354,7 +383,7 @@ fn execute_job(
         }
     };
 
-    let target = installer::install_target(&job.config.myprojects_path, &title, workshop_id);
+    let target = installer::install_target(&config.myprojects_path, &title, workshop_id);
 
     if target.exists() {
         log(

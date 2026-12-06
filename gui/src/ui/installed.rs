@@ -80,6 +80,10 @@ pub fn show(ui: &mut Ui, view: InstalledView<'_>, palette: &Palette) -> Option<I
         return action;
     }
 
+    // Decode only a few new previews per frame. A large library then opens
+    // quickly instead of freezing while every image is loaded at once.
+    let mut preview_budget = 4_usize;
+
     egui::ScrollArea::vertical()
         .id_salt("installed_scroll")
         .auto_shrink([false, false])
@@ -88,7 +92,9 @@ pub fn show(ui: &mut Ui, view: InstalledView<'_>, palette: &Palette) -> Option<I
                 ui.spacing_mut().item_spacing = Vec2::new(12.0, 12.0);
 
                 for item in view.items {
-                    if let Some(item_action) = tile(ui, item, view.previews, palette) {
+                    if let Some(item_action) =
+                        tile(ui, item, view.previews, &mut preview_budget, palette)
+                    {
                         action = Some(item_action);
                     }
                 }
@@ -102,6 +108,7 @@ fn tile(
     ui: &mut Ui,
     item: &InstalledItem,
     previews: &mut HashMap<PathBuf, Option<egui::TextureHandle>>,
+    preview_budget: &mut usize,
     palette: &Palette,
 ) -> Option<InstalledAction> {
     let mut action = None;
@@ -117,16 +124,19 @@ fn tile(
                 ui.set_width(tile_width);
                 ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
 
-                let texture = previews.entry(item.path.clone()).or_insert_with(|| {
-                    item.preview
+                if !previews.contains_key(&item.path) && *preview_budget > 0 {
+                    *preview_budget -= 1;
+                    let loaded = item
+                        .preview
                         .as_deref()
-                        .and_then(|preview| installed::load_preview_texture(ui.ctx(), preview))
-                });
+                        .and_then(|preview| installed::load_preview_texture(ui.ctx(), preview));
+                    previews.insert(item.path.clone(), loaded);
+                }
 
-                match texture {
+                match previews.get(&item.path).and_then(|entry| entry.as_ref()) {
                     Some(texture) => {
                         ui.add(
-                            egui::Image::new(&*texture)
+                            egui::Image::new(texture)
                                 .fit_to_exact_size(Vec2::splat(tile_width))
                                 .corner_radius(12),
                         );

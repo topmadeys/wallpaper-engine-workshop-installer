@@ -116,15 +116,22 @@ pub fn show(ui: &mut Ui, view: HistoryView<'_>, palette: &Palette) -> Option<His
         })
         .collect();
 
-    ui.label(
-        RichText::new(format!(
+    // Old entries stay searchable, but rendering all 500 cards every frame
+    // makes the tab crawl. Only the newest matches are laid out.
+    const MAX_RENDERED: usize = 100;
+    let total_filtered = filtered.len();
+    let filtered: Vec<&HistoryEntry> = filtered.into_iter().take(MAX_RENDERED).collect();
+
+    let count_text = if total_filtered > MAX_RENDERED {
+        format!("Showing latest {MAX_RENDERED} of {total_filtered} results")
+    } else {
+        format!(
             "{} result{}",
-            filtered.len(),
-            if filtered.len() == 1 { "" } else { "s" }
-        ))
-        .size(11.5)
-        .color(palette.muted),
-    );
+            total_filtered,
+            if total_filtered == 1 { "" } else { "s" }
+        )
+    };
+    ui.label(RichText::new(count_text).size(11.5).color(palette.muted));
 
     if filtered.is_empty() {
         widgets::empty_state(

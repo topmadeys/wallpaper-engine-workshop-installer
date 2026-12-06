@@ -326,8 +326,22 @@ pub fn save_file(config_path: &Path, file: &ConfigFile) -> Result<()> {
         file.password.as_deref().filter(|v| !v.is_empty()),
     );
 
-    fs::write(config_path, document.to_string())
+    // Write a sibling file and rename it over the config, so a crash or power
+    // loss cannot leave a truncated config.toml behind.
+    let contents = document.to_string();
+    let file_name = config_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config.toml".to_string());
+    let temporary = config_path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+
+    fs::write(&temporary, contents)
         .with_context(|| format!("could not write config file `{}`", config_path.display()))?;
+    if let Err(error) = fs::rename(&temporary, config_path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error)
+            .with_context(|| format!("could not replace config file `{}`", config_path.display()));
+    }
     Ok(())
 }
 

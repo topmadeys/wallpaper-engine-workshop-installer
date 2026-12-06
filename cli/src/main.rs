@@ -261,14 +261,18 @@ fn download_and_install(
     })?;
 
     let title = installer::read_title(&project_json)?;
-    let safe_title = installer::sanitize_title(title.as_deref().unwrap_or(""));
+    let safe_title = match title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+    {
+        Some(title) => installer::sanitize_title(title),
+        None => installer::fallback_title(workshop_id),
+    };
 
     // Print the sanitized value: Steam titles could contain terminal control
     // characters, and the sanitized value is what gets stored.
-    let display_title = match &title {
-        Some(raw) if !raw.trim().is_empty() => safe_title.clone(),
-        _ => "Wallpaper (project.json has no title)".to_string(),
-    };
+    let display_title = safe_title.clone();
     println!("    {} {}", "title".dimmed(), display_title.cyan());
 
     let target = installer::install_target(&config.myprojects_path, &safe_title, workshop_id);

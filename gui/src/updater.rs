@@ -16,6 +16,7 @@ use std::thread;
 use std::time::Duration;
 
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 const API_URL: &str =
     "https://api.github.com/repos/topmadeys/wallpaper-engine-workshop-installer/releases/latest";
@@ -26,6 +27,8 @@ pub struct UpdateInfo {
     pub version: String,
     pub zip_url: String,
     pub release_url: String,
+    /// `sha256:<hex>` from the GitHub release asset, when present.
+    pub digest: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +60,8 @@ struct Release {
 struct Asset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 /// Debug builds only check when explicitly asked, so development runs do not
@@ -113,6 +118,7 @@ fn check_latest(current: &str) -> Result<Option<UpdateInfo>, String> {
         version: latest,
         zip_url: asset.browser_download_url.clone(),
         release_url: release.html_url.clone(),
+        digest: asset.digest.clone(),
     }))
 }
 
@@ -186,6 +192,7 @@ fn download_and_stage(
 
     let mut reader = response.into_reader();
     let mut writer = BufWriter::new(fs::File::create(&part_path)?);
+    let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
     let mut written = 0_u64;
     let mut last_fraction = -1.0_f32;
@@ -203,6 +210,7 @@ fn download_and_stage(
             break;
         }
         writer.write_all(&buffer[..read])?;
+        hasher.update(&buffer[..read]);
         written += read as u64;
 
         let fraction = total.map(|total| (written as f32 / total as f32).clamp(0.0, 1.0));
@@ -220,6 +228,18 @@ fn download_and_stage(
 
     writer.flush()?;
     drop(writer);
+
+    if let Some(expected) = expected_sha256(&info.digest) {
+        let actual = hex_bytes(&hasher.finalize());
+        if actual != expected {
+            let _ = fs::remove_file(&part_path);
+            let _ = fs::remove_dir_all(&stage);
+            return Err(DownloadError::Failed(format!(
+                "The update download failed its SHA256 check (expected {expected}, got {actual}). Try again."
+            )));
+        }
+    }
+
     fs::rename(&part_path, &zip_path)?;
 
     extract_zip(&zip_path, &payload)?;
@@ -265,6 +285,37 @@ fn extract_zip(zip_path: &Path, destination: &Path) -> Result<(), DownloadError>
     Ok(())
 }
 
+fn expected_sha256(digest: &Option<String>) -> Option<String> {
+    let digest = digest.as_deref()?.trim();
+    let hex = digest.strip_prefix("sha256:")?;
+    (!hex.is_empty()).then(|| hex.to_ascii_lowercase())
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+/// Removes update folders left by earlier runs or cancelled downloads.
+pub fn cleanup_stale_stages() {
+    let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("wallpaper-workshop-update-")
+        {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 pub fn stage_root(version: &str) -> PathBuf {
     let safe: String = version
         .chars()
@@ -304,13 +355,28 @@ pub fn apply_update(version: &str) -> Result<(), String> {
     let script = format!(
         r#"@echo off
 setlocal
+set tries=0
 :wait
 tasklist /FI "PID eq {pid}" /NH 2>nul | find "{pid}" >nul
 if not errorlevel 1 (
   ping 127.0.0.1 -n 2 >nul
   goto wait
 )
+:copy
 robocopy "{payload}" "{install}" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+if errorlevel 8 goto retry
+goto copied
+:retry
+set /a tries+=1
+if %tries% GEQ 3 goto failed
+ping 127.0.0.1 -n 3 >nul
+goto copy
+:failed
+start "" /D "{install}" "{install}\wallpaper-workshop-gui.exe"
+del "%~f0" >nul 2>nul
+endlocal
+exit /b 1
+:copied
 start "" /D "{install}" "{install}\wallpaper-workshop-gui.exe"
 rmdir /s /q "{payload}"
 del "%~f0" >nul 2>nul
@@ -395,6 +461,32 @@ mod tests {
         let info = info.expect("1.2.0 should be newer than 1.1.9");
         assert_eq!(info.version, "1.2.0");
         assert!(info.zip_url.ends_with(".zip"));
+    }
+
+    #[test]
+    fn parses_sha256_digests() {
+        assert_eq!(
+            expected_sha256(&Some("sha256:ABC123".to_string())).as_deref(),
+            Some("abc123")
+        );
+        assert!(expected_sha256(&Some("md5:abc".to_string())).is_none());
+        assert!(expected_sha256(&None).is_none());
+        assert_eq!(hex_bytes(&[0xab, 0x01]), "ab01");
+    }
+
+    #[test]
+    fn rejects_a_missing_downloaded_payload() {
+        let version = format!(
+            "test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let error = apply_update(&version).unwrap_err();
+        assert!(error.contains("incomplete"));
+        let _ = fs::remove_dir_all(stage_root(&version));
     }
 
     #[test]

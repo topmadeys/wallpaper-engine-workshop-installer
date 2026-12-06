@@ -26,6 +26,7 @@ pub enum SettingsAction {
     OpenConfig,
     PickDepot,
     PickProjects,
+    ForgetPassword,
 }
 
 pub fn show(ui: &mut Ui, view: SettingsView<'_>, palette: &Palette) -> Option<SettingsAction> {
@@ -223,6 +224,14 @@ pub fn show(ui: &mut Ui, view: SettingsView<'_>, palette: &Palette) -> Option<Se
                 .clicked()
             {
                 *view.show_password = !*view.show_password;
+            }
+            if !view.draft.username.trim().is_empty()
+                && ui
+                    .button("Forget saved")
+                    .on_hover_text("Remove the password stored in Windows Credential Manager")
+                    .clicked()
+            {
+                action = Some(SettingsAction::ForgetPassword);
             }
         });
 
