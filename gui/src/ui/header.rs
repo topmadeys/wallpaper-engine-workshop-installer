@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use egui::{Align, Color32, Frame, Layout, Margin, RichText, Ui};
+use egui::{Align, Layout, RichText, Ui};
 
 use crate::model::ThemeMode;
 use crate::theme::Palette;
@@ -14,6 +14,7 @@ pub struct HeaderState<'a> {
     pub active_jobs: usize,
     pub log_visible: bool,
     pub myprojects: Option<&'a Path>,
+    pub logo: &'a egui::TextureHandle,
 }
 
 pub enum HeaderAction {
@@ -27,15 +28,13 @@ pub fn show(ui: &mut Ui, state: HeaderState<'_>, palette: &Palette) -> Option<He
     let mut action = None;
 
     ui.horizontal(|ui| {
-        Frame::new()
-            .fill(palette.accent)
-            .corner_radius(10)
-            .inner_margin(Margin::symmetric(11, 7))
-            .show(ui, |ui| {
-                ui.label(RichText::new("W").size(19.0).strong().color(Color32::WHITE));
-            });
+        ui.add(
+            egui::Image::from_texture(state.logo)
+                .fit_to_exact_size(egui::Vec2::splat(34.0))
+                .corner_radius(9),
+        );
 
-        ui.add_space(2.0);
+        ui.add_space(8.0);
         ui.label(
             RichText::new("Wallpaper Workshop")
                 .size(18.0)

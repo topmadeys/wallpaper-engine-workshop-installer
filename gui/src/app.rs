@@ -38,6 +38,7 @@ pub struct App {
     bridge_error: Option<String>,
     browser: Option<BrowserHandle>,
     browser_pending_ids: Vec<String>,
+    logo: egui::TextureHandle,
     config_path: PathBuf,
     config: Option<AppConfig>,
     config_file: ConfigFile,
@@ -95,6 +96,7 @@ impl App {
             Arc::clone(&focus_requested),
         );
         crate::theme::install_fonts(&cc.egui_ctx);
+        let logo = load_logo(&cc.egui_ctx);
 
         let persisted: PersistedState = cc
             .storage
@@ -115,6 +117,7 @@ impl App {
             bridge_error,
             browser: None,
             browser_pending_ids: Vec::new(),
+            logo,
             config_path,
             config: loaded.resolved,
             config_file: loaded.file,
@@ -1452,6 +1455,7 @@ impl App {
                         theme_follows_system: self.theme_preference == ThemePreference::System,
                         active_jobs: self.active_jobs(),
                         log_visible: self.log_visible,
+                        logo: &self.logo,
                         myprojects: self
                             .config
                             .as_ref()
@@ -2139,6 +2143,26 @@ fn explorer_argument(path: &Path) -> Result<PathBuf, String> {
     };
 
     Ok(PathBuf::from(text.replace('/', "\\")))
+}
+
+/// Decodes the app icon once and uploads it as a texture for the header.
+fn load_logo(context: &egui::Context) -> egui::TextureHandle {
+    let fallback = || {
+        context.load_texture(
+            "logo-fallback",
+            egui::ColorImage::new([1, 1], Color32::from_rgb(106, 75, 240)),
+            egui::TextureOptions::LINEAR,
+        )
+    };
+
+    let Ok(image) = image::load_from_memory(include_bytes!("../../assets/logo.png")) else {
+        return fallback();
+    };
+    let rgba = image.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let color =
+        egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], rgba.as_raw());
+    context.load_texture("logo", color, egui::TextureOptions::LINEAR)
 }
 
 #[cfg(test)]
