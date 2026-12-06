@@ -1,20 +1,18 @@
 //! Workshop browser - WebView2 window that intercepts Workshop item URLs
 //! and forwards the extracted IDs back to the egui app.
 //!
-//! The browser runs on its own OS thread with its own winit event loop.
-//! Communication with egui happens through shared thread-safe objects:
-//!   - `pending_ids`: IDs intercepted by JS -> app calls `enqueue()`
-//!   - `close_requested`: set to `true` by the app when it wants the window closed
-//!   - `is_open`: `true` while the browser thread and window are alive
-//!   - `error`: captures initialization or runtime errors for the GUI log
+//! winit allows exactly one event loop per process, so the loop is built once
+//! and kept alive for the whole app. Opening and closing the browser creates
+//! and drops only the window and webview, not the loop.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
-use winit::event_loop::ActiveEventLoop;
+use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::{Window, WindowAttributes, WindowId};
 use wry::WebViewBuilder;
 
@@ -28,7 +26,7 @@ pub struct BrowserHandle {
     pub pending_ids: Arc<Mutex<Vec<String>>>,
     /// Set to true to request the browser window close.
     pub close_requested: Arc<AtomicBool>,
-    /// True while the browser thread is alive.
+    /// True while the browser window is alive.
     pub is_open: Arc<AtomicBool>,
     /// Last error encountered by the browser thread, if any.
     pub error: Arc<Mutex<Option<String>>>,
@@ -79,44 +77,134 @@ fn item_id_from_url(url: &str) -> Option<String> {
     wallpaper_workshop_installer::workshop::extract_workshop_id(url)
 }
 
-/// Spawn the browser window on a background thread. Returns a [`BrowserHandle`]
-/// immediately; the window appears asynchronously.
-pub fn spawn() -> BrowserHandle {
-    let pending_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let close_requested = Arc::new(AtomicBool::new(false));
-    let is_open = Arc::new(AtomicBool::new(true));
-    let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-
-    let handle = BrowserHandle {
-        pending_ids: Arc::clone(&pending_ids),
-        close_requested: Arc::clone(&close_requested),
-        is_open: Arc::clone(&is_open),
-        error: Arc::clone(&error),
-    };
-
-    thread::spawn(move || {
-        run_browser(pending_ids, close_requested, is_open, error);
-    });
-
-    handle
-}
-
-// ── Internal: browser event loop ────────────────────────────────────────────
-
-struct BrowserApp {
+/// Shared state for one browser window.
+struct SessionState {
     pending_ids: Arc<Mutex<Vec<String>>>,
     close_requested: Arc<AtomicBool>,
     is_open: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
-    window: Option<Window>,
-    webview: Option<wry::WebView>,
 }
 
-impl ApplicationHandler for BrowserApp {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
+enum Command {
+    Open(SessionState),
+}
+
+struct Service {
+    commands: Sender<Command>,
+    proxy: EventLoopProxy<()>,
+}
+
+static SERVICE: OnceLock<Result<Service, String>> = OnceLock::new();
+
+/// Builds the one event loop this process may have, or returns its error.
+///
+/// winit's \`EventLoop\` is not \`Send\`, so it is built inside the browser thread
+/// and the thread hands back only the command sender and wake-up proxy.
+fn service() -> Result<&'static Service, String> {
+    SERVICE
+        .get_or_init(|| {
+            let (ready, started) = mpsc::channel();
+
+            thread::spawn(move || {
+                let mut builder = winit::event_loop::EventLoop::<()>::builder();
+                #[cfg(target_os = "windows")]
+                builder.with_any_thread(true);
+
+                let event_loop = match builder.build() {
+                    Ok(event_loop) => event_loop,
+                    Err(error) => {
+                        let _ = ready.send(Err(format!("EventLoop creation failed: {error}")));
+                        return;
+                    }
+                };
+
+                let proxy = event_loop.create_proxy();
+                let (commands, receiver) = mpsc::channel();
+                let _ = ready.send(Ok(Service {
+                    commands: commands.clone(),
+                    proxy,
+                }));
+                run_browser(event_loop, receiver);
+            });
+
+            started
+                .recv()
+                .unwrap_or_else(|_| Err("browser thread exited before starting".to_string()))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// Opens the browser window, starting the shared event loop on first use.
+pub fn spawn() -> BrowserHandle {
+    let state = SessionState {
+        pending_ids: Arc::new(Mutex::new(Vec::new())),
+        close_requested: Arc::new(AtomicBool::new(false)),
+        is_open: Arc::new(AtomicBool::new(true)),
+        error: Arc::new(Mutex::new(None)),
+    };
+
+    let handle = BrowserHandle {
+        pending_ids: Arc::clone(&state.pending_ids),
+        close_requested: Arc::clone(&state.close_requested),
+        is_open: Arc::clone(&state.is_open),
+        error: Arc::clone(&state.error),
+    };
+
+    match service() {
+        Ok(service) => {
+            let _ = service.commands.send(Command::Open(state));
+            let _ = service.proxy.send_event(());
         }
+        Err(message) => {
+            handle.is_open.store(false, Ordering::Relaxed);
+            if let Ok(mut guard) = handle.error.lock() {
+                *guard = Some(message);
+            }
+        }
+    }
+
+    handle
+}
+
+struct Session {
+    state: SessionState,
+    // Order matters: wry wants the webview gone before its window.
+    _webview: wry::WebView,
+    _window: Window,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // wry requires the webview to go before the window.
+        self.state.is_open.store(false, Ordering::Relaxed);
+    }
+}
+
+struct BrowserApp {
+    receiver: Receiver<Command>,
+    session: Option<Session>,
+}
+
+impl BrowserApp {
+    fn handle_commands(&mut self, event_loop: &ActiveEventLoop) {
+        while let Ok(command) = self.receiver.try_recv() {
+            match command {
+                Command::Open(state) => self.open(event_loop, state),
+            }
+        }
+
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.state.close_requested.load(Ordering::Relaxed))
+        {
+            self.session = None;
+        }
+    }
+
+    fn open(&mut self, event_loop: &ActiveEventLoop, state: SessionState) {
+        self.session = None;
 
         let attrs = WindowAttributes::default()
             .with_title("Workshop Browser - Wallpaper Engine")
@@ -124,21 +212,14 @@ impl ApplicationHandler for BrowserApp {
             .with_min_inner_size(winit::dpi::LogicalSize::new(640u32, 480u32));
 
         let window = match event_loop.create_window(attrs) {
-            Ok(w) => w,
-            Err(e) => {
-                let msg = format!("Failed to create window: {e}");
-                eprintln!("[BrowserThread] {msg}");
-                if let Ok(mut guard) = self.error.lock() {
-                    *guard = Some(msg);
-                }
-                self.is_open.store(false, Ordering::Relaxed);
-                event_loop.exit();
+            Ok(window) => window,
+            Err(error) => {
+                fail(&state, format!("Failed to create window: {error}"));
                 return;
             }
         };
 
-        let pending_ids = Arc::clone(&self.pending_ids);
-
+        let pending_ids = Arc::clone(&state.pending_ids);
         let webview = WebViewBuilder::new()
             .with_url(WORKSHOP_URL)
             .with_navigation_handler(move |url| {
@@ -155,101 +236,67 @@ impl ApplicationHandler for BrowserApp {
             .build(&window);
 
         match webview {
-            Ok(wv) => {
-                self.webview = Some(wv);
-                self.window = Some(window);
+            Ok(webview) => {
+                self.session = Some(Session {
+                    state,
+                    _webview: webview,
+                    _window: window,
+                });
             }
-            Err(e) => {
-                let msg = format!("WebView2 failed to initialize: {e}. Check if Microsoft Edge WebView2 Runtime is installed.");
-                eprintln!("[BrowserThread] {msg}");
-                if let Ok(mut guard) = self.error.lock() {
-                    *guard = Some(msg);
-                }
-                self.is_open.store(false, Ordering::Relaxed);
-                event_loop.exit();
-            }
+            Err(error) => fail(
+                &state,
+                format!(
+                    "WebView2 failed to initialize: {error}. Check if Microsoft Edge WebView2 Runtime is installed."
+                ),
+            ),
         }
-    }
-
-    fn window_event(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
-        event: WindowEvent,
-    ) {
-        match event {
-            WindowEvent::CloseRequested => {
-                event_loop.exit();
-            }
-            WindowEvent::RedrawRequested => {
-                if let Some(w) = &self.window {
-                    w.request_redraw();
-                }
-            }
-            _ => {}
-        }
-
-        // Check if the egui side requested a close.
-        if self.close_requested.load(Ordering::Relaxed) {
-            event_loop.exit();
-        }
-    }
-
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.close_requested.load(Ordering::Relaxed) {
-            event_loop.exit();
-        }
-    }
-
-    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        // Drop the webview before the window; wry requires this ordering.
-        self.webview = None;
-        self.window = None;
-        self.is_open.store(false, Ordering::Relaxed);
     }
 }
 
-fn run_browser(
-    pending_ids: Arc<Mutex<Vec<String>>>,
-    close_requested: Arc<AtomicBool>,
-    is_open: Arc<AtomicBool>,
-    error: Arc<Mutex<Option<String>>>,
-) {
-    let mut builder = winit::event_loop::EventLoop::builder();
-    #[cfg(target_os = "windows")]
-    builder.with_any_thread(true);
+fn fail(state: &SessionState, message: String) {
+    eprintln!("[BrowserThread] {message}");
+    if let Ok(mut guard) = state.error.lock() {
+        *guard = Some(message);
+    }
+    state.is_open.store(false, Ordering::Relaxed);
+}
 
-    let event_loop = match builder.build() {
-        Ok(el) => el,
-        Err(e) => {
-            let msg = format!("EventLoop creation failed: {e}");
-            eprintln!("[BrowserThread] {msg}");
-            if let Ok(mut guard) = error.lock() {
-                *guard = Some(msg);
-            }
-            is_open.store(false, Ordering::Relaxed);
-            return;
-        }
-    };
+impl ApplicationHandler<()> for BrowserApp {
+    fn resumed(&mut self, _event_loop: &ActiveEventLoop) {}
 
-    let mut app = BrowserApp {
-        pending_ids,
-        close_requested,
-        is_open: Arc::clone(&is_open),
-        error: Arc::clone(&error),
-        window: None,
-        webview: None,
-    };
-
-    if let Err(e) = event_loop.run_app(&mut app) {
-        let msg = format!("Browser event loop error: {e}");
-        eprintln!("[BrowserThread] {msg}");
-        if let Ok(mut guard) = error.lock() {
-            *guard = Some(msg);
+    fn window_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        if let WindowEvent::CloseRequested = event {
+            self.session = None;
         }
     }
 
-    is_open.store(false, Ordering::Relaxed);
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: ()) {
+        self.handle_commands(event_loop);
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.handle_commands(event_loop);
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.session = None;
+    }
+}
+
+fn run_browser(event_loop: winit::event_loop::EventLoop<()>, receiver: Receiver<Command>) {
+    let mut app = BrowserApp {
+        receiver,
+        session: None,
+    };
+
+    if let Err(error) = event_loop.run_app(&mut app) {
+        eprintln!("[BrowserThread] Browser event loop error: {error}");
+    }
 }
 
 #[cfg(test)]
