@@ -1,0 +1,408 @@
+//! Update check, download, and self-replacement.
+//!
+//! The running executable cannot overwrite itself on Windows, so the update is
+//! downloaded and extracted into a temporary folder, then a small batch helper
+//! waits for this process to exit, copies the new files into the install
+//! folder, and starts the new executable.
+
+use std::fs;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use serde::Deserialize;
+
+const API_URL: &str =
+    "https://api.github.com/repos/topmadeys/wallpaper-engine-workshop-installer/releases/latest";
+const USER_AGENT: &str = "wallpaper-workshop-updater";
+
+#[derive(Debug, Clone)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub zip_url: String,
+    pub release_url: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum UpdateState {
+    Available,
+    Downloading(Option<f32>),
+    Ready,
+    Error(String),
+}
+
+#[derive(Debug)]
+pub enum UpdateEvent {
+    Available(UpdateInfo),
+    CheckFailed(String),
+    Progress(Option<f32>),
+    Downloaded(UpdateInfo),
+    Failed(String),
+}
+
+#[derive(Debug, Deserialize)]
+struct Release {
+    tag_name: String,
+    html_url: String,
+    #[serde(default)]
+    assets: Vec<Asset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Asset {
+    name: String,
+    browser_download_url: String,
+}
+
+/// Debug builds only check when explicitly asked, so development runs do not
+/// prompt or replace the debug executable.
+pub fn enabled() -> bool {
+    !cfg!(debug_assertions) || std::env::var_os("WALLPAPER_WORKSHOP_FORCE_UPDATE_CHECK").is_some()
+}
+
+pub fn spawn_check(current: &str, events: Sender<UpdateEvent>, context: egui::Context) {
+    if !enabled() {
+        return;
+    }
+
+    let current = current.to_string();
+    thread::spawn(move || {
+        let result = check_latest(&current);
+        let event = match result {
+            Ok(Some(info)) => UpdateEvent::Available(info),
+            Ok(None) => return,
+            Err(error) => UpdateEvent::CheckFailed(error),
+        };
+        let _ = events.send(event);
+        context.request_repaint();
+    });
+}
+
+fn check_latest(current: &str) -> Result<Option<UpdateInfo>, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout(Duration::from_secs(20))
+        .build();
+    let response = agent
+        .get(API_URL)
+        .set("User-Agent", USER_AGENT)
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|error| format!("Update check failed: {error}"))?;
+    let release: Release = response
+        .into_json()
+        .map_err(|error| format!("Update check returned invalid data: {error}"))?;
+
+    let latest = release.tag_name.trim_start_matches('v').to_string();
+    if !version_is_newer(&latest, current) {
+        return Ok(None);
+    }
+
+    let asset = release
+        .assets
+        .iter()
+        .find(|asset| asset.name.starts_with("wallpaper-workshop-") && asset.name.ends_with(".zip"))
+        .ok_or_else(|| format!("Release v{latest} has no Windows ZIP asset."))?;
+
+    Ok(Some(UpdateInfo {
+        version: latest,
+        zip_url: asset.browser_download_url.clone(),
+        release_url: release.html_url.clone(),
+    }))
+}
+
+/// Downloads the release ZIP, extracts it into the temp stage, and reports
+/// progress. Returns without an event when the user cancels.
+pub fn spawn_download(
+    info: UpdateInfo,
+    cancel: Arc<AtomicBool>,
+    events: Sender<UpdateEvent>,
+    context: egui::Context,
+) {
+    thread::spawn(move || {
+        let result = download_and_stage(&info, &cancel, &events, &context);
+        match result {
+            Ok(()) => {
+                let _ = events.send(UpdateEvent::Downloaded(info));
+            }
+            Err(DownloadError::Cancelled) => {}
+            Err(DownloadError::Failed(error)) => {
+                let _ = events.send(UpdateEvent::Failed(error));
+            }
+        }
+        context.request_repaint();
+    });
+}
+
+enum DownloadError {
+    Cancelled,
+    Failed(String),
+}
+
+impl From<std::io::Error> for DownloadError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Failed(error.to_string())
+    }
+}
+
+fn download_and_stage(
+    info: &UpdateInfo,
+    cancel: &AtomicBool,
+    events: &Sender<UpdateEvent>,
+    context: &egui::Context,
+) -> Result<(), DownloadError> {
+    let stage = stage_root(&info.version);
+    let payload = stage.join("payload");
+    let zip_path = stage.join("update.zip");
+    let part_path = stage.join("update.zip.part");
+
+    let _ = fs::remove_dir_all(&stage);
+    fs::create_dir_all(&payload).map_err(|error| {
+        DownloadError::Failed(format!(
+            "Could not create the update folder `{}`: {error}",
+            stage.display()
+        ))
+    })?;
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30 * 60))
+        .build();
+    let response = agent
+        .get(&info.zip_url)
+        .set("User-Agent", USER_AGENT)
+        .call()
+        .map_err(|error| DownloadError::Failed(format!("Update download failed: {error}")))?;
+
+    let total = response
+        .header("Content-Length")
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0);
+
+    let mut reader = response.into_reader();
+    let mut writer = BufWriter::new(fs::File::create(&part_path)?);
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut written = 0_u64;
+    let mut last_fraction = -1.0_f32;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            drop(writer);
+            let _ = fs::remove_file(&part_path);
+            let _ = fs::remove_dir_all(&stage);
+            return Err(DownloadError::Cancelled);
+        }
+
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        writer.write_all(&buffer[..read])?;
+        written += read as u64;
+
+        let fraction = total.map(|total| (written as f32 / total as f32).clamp(0.0, 1.0));
+        if let Some(fraction) = fraction {
+            if (fraction - last_fraction).abs() >= 0.01 || fraction >= 1.0 {
+                last_fraction = fraction;
+                let _ = events.send(UpdateEvent::Progress(Some(fraction)));
+                context.request_repaint();
+            }
+        } else if written % (1024 * 1024) < read as u64 {
+            let _ = events.send(UpdateEvent::Progress(None));
+            context.request_repaint();
+        }
+    }
+
+    writer.flush()?;
+    drop(writer);
+    fs::rename(&part_path, &zip_path)?;
+
+    extract_zip(&zip_path, &payload)?;
+    let _ = fs::remove_file(&zip_path);
+
+    if !payload.join("wallpaper-workshop-gui.exe").is_file() {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(DownloadError::Failed(
+            "The update ZIP did not contain wallpaper-workshop-gui.exe.".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+fn extract_zip(zip_path: &Path, destination: &Path) -> Result<(), DownloadError> {
+    let file = fs::File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(BufReader::new(file))
+        .map_err(|error| DownloadError::Failed(format!("Could not read update ZIP: {error}")))?;
+
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(|error| {
+            DownloadError::Failed(format!("Could not read update ZIP entry: {error}"))
+        })?;
+        let Some(relative) = entry.enclosed_name() else {
+            continue;
+        };
+        let output = destination.join(relative);
+
+        if entry.is_dir() {
+            fs::create_dir_all(&output)?;
+            continue;
+        }
+
+        if let Some(parent) = output.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut writer = BufWriter::new(fs::File::create(&output)?);
+        std::io::copy(&mut entry, &mut writer)?;
+        writer.flush()?;
+    }
+
+    Ok(())
+}
+
+pub fn stage_root(version: &str) -> PathBuf {
+    let safe: String = version
+        .chars()
+        .filter(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_')
+        })
+        .collect();
+    std::env::temp_dir().join(format!("wallpaper-workshop-update-{safe}"))
+}
+
+/// Writes and launches the helper that replaces the running EXE after exit.
+/// The caller must exit immediately after this succeeds.
+pub fn apply_update(version: &str) -> Result<(), String> {
+    let stage = stage_root(version);
+    let payload = stage.join("payload");
+    if !payload.join("wallpaper-workshop-gui.exe").is_file() {
+        return Err("The downloaded update is incomplete. Try again.".to_string());
+    }
+
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("Could not locate the running executable: {error}"))?;
+    let install = executable
+        .parent()
+        .ok_or_else(|| "The running executable has no parent folder.".to_string())?
+        .to_path_buf();
+
+    let probe = install.join(format!(".update-write-test-{}", std::process::id()));
+    fs::write(&probe, b"test").map_err(|error| {
+        format!(
+            "The install folder `{}` is not writable: {error}. Move the app to a writable folder.",
+            install.display()
+        )
+    })?;
+    let _ = fs::remove_file(&probe);
+
+    let helper = stage.join("apply-update.cmd");
+    let script = format!(
+        r#"@echo off
+setlocal
+:wait
+tasklist /FI "PID eq {pid}" /NH 2>nul | find "{pid}" >nul
+if not errorlevel 1 (
+  ping 127.0.0.1 -n 2 >nul
+  goto wait
+)
+robocopy "{payload}" "{install}" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+start "" /D "{install}" "{install}\wallpaper-workshop-gui.exe"
+rmdir /s /q "{payload}"
+del "%~f0" >nul 2>nul
+endlocal
+"#,
+        pid = std::process::id(),
+        payload = payload.display(),
+        install = install.display()
+    )
+    .replace('\n', "\r\n");
+    fs::write(&helper, script)
+        .map_err(|error| format!("Could not write the update helper: {error}"))?;
+
+    let mut command = Command::new("cmd.exe");
+    command
+        .arg("/C")
+        .arg(&helper)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+        .spawn()
+        .map_err(|error| format!("Could not start the update helper: {error}"))?;
+
+    Ok(())
+}
+
+fn version_is_newer(latest: &str, current: &str) -> bool {
+    let Some(latest) = parse_version(latest) else {
+        return false;
+    };
+    let Some(current) = parse_version(current) else {
+        return false;
+    };
+
+    let length = latest.len().max(current.len());
+    for index in 0..length {
+        let left = latest.get(index).copied().unwrap_or(0);
+        let right = current.get(index).copied().unwrap_or(0);
+        if left != right {
+            return left > right;
+        }
+    }
+    false
+}
+
+fn parse_version(version: &str) -> Option<Vec<u64>> {
+    let version = version.trim().trim_start_matches('v');
+    let parts: Option<Vec<u64>> = version
+        .split('.')
+        .map(|part| part.parse::<u64>().ok())
+        .collect();
+    let parts = parts?;
+    (!parts.is_empty()).then_some(parts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compares_versions_numerically() {
+        assert!(version_is_newer("1.10.0", "1.9.9"));
+        assert!(version_is_newer("2.0", "1.99.99"));
+        assert!(version_is_newer("1.2.1", "1.2.0"));
+        assert!(!version_is_newer("1.2.0", "1.2.0"));
+        assert!(!version_is_newer("1.2", "1.2.0"));
+        assert!(!version_is_newer("v1.1.9", "1.2.0"));
+        assert!(!version_is_newer("not-a-version", "1.2.0"));
+    }
+
+    #[test]
+    #[ignore = "hits the GitHub API"]
+    fn live_check_finds_latest_release() {
+        let info = check_latest("1.1.9").expect("check should reach GitHub");
+        let info = info.expect("1.2.0 should be newer than 1.1.9");
+        assert_eq!(info.version, "1.2.0");
+        assert!(info.zip_url.ends_with(".zip"));
+    }
+
+    #[test]
+    fn builds_safe_stage_path() {
+        let path = stage_root("v1.2.3/../../evil");
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("wallpaper-workshop-update-"));
+        assert!(!name.contains('/'));
+        assert!(!name.contains('\\'));
+    }
+}

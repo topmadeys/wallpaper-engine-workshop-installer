@@ -133,6 +133,14 @@ Files are installed as:
 
 The CLI installs to the same name, so either frontend can refresh the item.
 
+## Updating the app
+
+The app checks GitHub for a newer release when it starts. If one exists, a
+dialog appears with **Update** and **Cancel**. **Update** downloads the release
+into a temporary folder, replaces the app files, and restarts it; **Cancel**
+keeps the current version until the next launch. The folder containing the EXE
+must be writable, so avoid `C:\Program Files` unless you run the app elevated.
+
 ## Troubleshooting
 
 | Symptom | Fix |

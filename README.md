@@ -113,6 +113,19 @@ Queue entries that were active when the app closed are restored as cancelled so
 they cannot silently resume. Closing the window with active downloads asks the
 worker to stop and waits briefly for cleanup.
 
+## Updates
+
+The GUI checks the latest GitHub release on startup. When a newer version exists
+a dark-overlay dialog offers **Update** and **Cancel**:
+
+- **Update** downloads the release ZIP to a temporary folder, shows progress,
+  then replaces the app and restarts it. Settings and history are kept.
+- **Cancel** skips the update for this session.
+
+The install folder must be writable. If the app sits in `C:\Program Files`,
+move it to a user folder or run it elevated. Debug builds skip the check unless
+`WALLPAPER_WORKSHOP_FORCE_UPDATE_CHECK=1` is set.
+
 ## Run logs
 
 The CLI appends downloader output to `out.txt` and errors to `err.txt` in the

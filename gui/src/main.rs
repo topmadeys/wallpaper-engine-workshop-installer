@@ -12,6 +12,7 @@ mod model;
 mod single_instance;
 mod theme;
 mod ui;
+mod updater;
 mod workshop_browser;
 
 fn main() -> eframe::Result<()> {

@@ -20,7 +20,7 @@ pub fn show(context: &egui::Context, toasts: &[Toast], palette: &Palette) -> Vec
 
     Area::new(Id::new("toasts"))
         .anchor(Align2::RIGHT_TOP, egui::vec2(-18.0, 18.0))
-        .order(Order::Foreground)
+        .order(Order::Middle)
         .show(context, |ui| {
             ui.set_width(360.0);
 

@@ -28,6 +28,7 @@ use crate::ui::{
     browse, drag_overlay, header, history, installed as installed_tab, logs, queue, settings,
     toasts, widgets,
 };
+use crate::updater::{self, UpdateEvent, UpdateInfo, UpdateState};
 use crate::workshop_browser::{self, BrowserHandle};
 
 struct SteamGuardPrompt {
@@ -48,6 +49,13 @@ pub struct App {
     installed_loaded_for: Option<PathBuf>,
     installed_error: Option<String>,
     installed_delete_confirm: Option<PathBuf>,
+    update_events: mpsc::Receiver<UpdateEvent>,
+    update_sender: mpsc::Sender<UpdateEvent>,
+    update_info: Option<UpdateInfo>,
+    update_state: UpdateState,
+    update_cancel: Option<Arc<AtomicBool>>,
+    pending_update: Option<UpdateInfo>,
+    update_dismissed: bool,
     logo: egui::TextureHandle,
     config_path: PathBuf,
     config: Option<AppConfig>,
@@ -122,6 +130,13 @@ impl App {
         let theme_preference = persisted.theme;
         let theme = theme_preference.resolve(cc.egui_ctx.system_theme());
 
+        let (update_sender, update_events) = mpsc::channel();
+        updater::spawn_check(
+            env!("CARGO_PKG_VERSION"),
+            update_sender.clone(),
+            cc.egui_ctx.clone(),
+        );
+
         let mut app = Self {
             bridge,
             bridge_error,
@@ -133,6 +148,13 @@ impl App {
             installed_loaded_for: None,
             installed_error: None,
             installed_delete_confirm: None,
+            update_events,
+            update_sender,
+            update_info: None,
+            update_state: UpdateState::Available,
+            update_cancel: None,
+            pending_update: None,
+            update_dismissed: false,
             logo,
             config_path,
             config: loaded.resolved,
@@ -1753,6 +1775,8 @@ impl App {
         if self.drag_hover {
             drag_overlay::show(context, &palette);
         }
+
+        self.draw_update_prompt(context, &palette);
     }
 
     fn draw_tabs(&mut self, ui: &mut egui::Ui, palette: &Palette) {
@@ -2053,6 +2077,283 @@ impl App {
             });
     }
 
+    fn drain_update_events(&mut self, _context: &egui::Context) {
+        while let Ok(event) = self.update_events.try_recv() {
+            match event {
+                UpdateEvent::Available(info) => {
+                    if self.update_info.is_some() || self.update_dismissed {
+                        continue;
+                    }
+                    self.push_log(
+                        LogLevel::Info,
+                        "Update",
+                        format!("Version {} is available", info.version),
+                    );
+                    if self.active_jobs() == 0 {
+                        self.update_info = Some(info);
+                        self.update_state = UpdateState::Available;
+                    } else {
+                        self.pending_update = Some(info);
+                    }
+                }
+                UpdateEvent::CheckFailed(error) => {
+                    self.push_log(LogLevel::Muted, "Update", error);
+                }
+                UpdateEvent::Progress(progress) => {
+                    if matches!(self.update_state, UpdateState::Downloading(_)) {
+                        self.update_state = UpdateState::Downloading(progress);
+                    }
+                }
+                UpdateEvent::Downloaded(info) => {
+                    self.update_info = Some(info.clone());
+                    self.update_state = UpdateState::Ready;
+                    if self.active_jobs() == 0 {
+                        self.install_downloaded_update(&info);
+                    }
+                }
+                UpdateEvent::Failed(error) => {
+                    self.update_state = UpdateState::Error(error.clone());
+                    self.push_log(LogLevel::Error, "Update", error);
+                }
+            }
+        }
+    }
+
+    fn maybe_show_pending_update(&mut self) {
+        if self.pending_update.is_none()
+            || self.update_info.is_some()
+            || self.update_dismissed
+            || self.active_jobs() > 0
+        {
+            return;
+        }
+
+        if let Some(info) = self.pending_update.take() {
+            self.update_info = Some(info);
+            self.update_state = UpdateState::Available;
+        }
+    }
+
+    fn start_update_download(&mut self, context: &egui::Context) {
+        let Some(info) = self.update_info.clone() else {
+            return;
+        };
+        if matches!(self.update_state, UpdateState::Downloading(_)) {
+            return;
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_cancel = Some(Arc::clone(&cancel));
+        self.update_state = UpdateState::Downloading(None);
+        updater::spawn_download(info, cancel, self.update_sender.clone(), context.clone());
+    }
+
+    fn cancel_update(&mut self) {
+        if let Some(cancel) = self.update_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.update_info = None;
+        self.pending_update = None;
+        self.update_state = UpdateState::Available;
+        self.update_dismissed = true;
+    }
+
+    fn install_downloaded_update(&mut self, info: &UpdateInfo) {
+        match updater::apply_update(&info.version) {
+            Ok(()) => {
+                self.push_log(
+                    LogLevel::Success,
+                    "Update",
+                    format!("Restarting to install version {}", info.version),
+                );
+                std::process::exit(0);
+            }
+            Err(error) => {
+                self.update_state = UpdateState::Error(error.clone());
+                self.push_log(LogLevel::Error, "Update", error);
+            }
+        }
+    }
+
+    fn draw_update_prompt(&mut self, context: &egui::Context, palette: &Palette) {
+        let Some(info) = self.update_info.clone() else {
+            return;
+        };
+        let state = self.update_state.clone();
+        let screen = context.screen_rect();
+
+        egui::Area::new(Id::new("update_dim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(context, |ui| {
+                let (rect, response) =
+                    ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(190));
+                response.on_hover_cursor(egui::CursorIcon::NotAllowed);
+            });
+
+        let mut start = false;
+        let mut cancel = false;
+        let mut restart = false;
+        let mut open_release = false;
+
+        egui::Window::new("New update available")
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(context, |ui| {
+                ui.set_width(430.0);
+                ui.label(
+                    RichText::new(format!("Version {} is available.", info.version))
+                        .size(17.0)
+                        .strong()
+                        .color(palette.text),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "You are running {}. The update is downloaded to a temporary folder and installed on restart.",
+                        env!("CARGO_PKG_VERSION")
+                    ))
+                    .size(12.0)
+                    .color(palette.muted),
+                );
+                ui.add_space(8.0);
+
+                match &state {
+                    UpdateState::Available => {
+                        ui.label(
+                            RichText::new(
+                                "Update now? The app will restart when the download finishes.",
+                            )
+                            .size(12.5)
+                            .color(palette.text),
+                        );
+                    }
+                    UpdateState::Downloading(progress) => {
+                        ui.label(
+                            RichText::new("Downloading update...")
+                                .size(12.5)
+                                .strong()
+                                .color(palette.text),
+                        );
+                        ui.add_space(4.0);
+                        widgets::progress_bar(
+                            ui,
+                            progress.unwrap_or(0.0),
+                            palette.accent,
+                            palette,
+                        );
+                        if let Some(progress) = progress {
+                            ui.label(
+                                RichText::new(format!("{:.0}%", progress * 100.0))
+                                    .size(11.5)
+                                    .color(palette.muted),
+                            );
+                        }
+                    }
+                    UpdateState::Ready => {
+                        ui.label(
+                            RichText::new(
+                                "The update is downloaded. Finish or cancel active downloads, then restart to install it.",
+                            )
+                            .size(12.5)
+                            .color(palette.text),
+                        );
+                    }
+                    UpdateState::Error(error) => {
+                        widgets::callout(
+                            ui,
+                            palette.error,
+                            "Update failed",
+                            error,
+                            palette,
+                        );
+                    }
+                }
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    match &state {
+                        UpdateState::Available => {
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("Update")
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(palette.accent)
+                                    .stroke(Stroke::NONE)
+                                    .min_size(Vec2::new(108.0, 30.0)),
+                                )
+                                .clicked()
+                            {
+                                start = true;
+                            }
+                        }
+                        UpdateState::Downloading(_) => {}
+                        UpdateState::Ready => {
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("Restart & install")
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(palette.accent)
+                                    .stroke(Stroke::NONE)
+                                    .min_size(Vec2::new(150.0, 30.0)),
+                                )
+                                .clicked()
+                            {
+                                restart = true;
+                            }
+                        }
+                        UpdateState::Error(_) => {
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("Retry").strong().color(Color32::WHITE),
+                                    )
+                                    .fill(palette.accent)
+                                    .stroke(Stroke::NONE)
+                                    .min_size(Vec2::new(92.0, 30.0)),
+                                )
+                                .clicked()
+                            {
+                                start = true;
+                            }
+                            if ui.button("Open release page").clicked() {
+                                open_release = true;
+                            }
+                        }
+                    }
+
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if cancel {
+            self.cancel_update();
+            return;
+        }
+        if open_release {
+            if let Err(error) = open_in_browser(&info.release_url) {
+                self.push_log(LogLevel::Warning, "Update", error);
+            }
+        }
+        if start {
+            self.start_update_download(context);
+        }
+        if restart {
+            self.install_downloaded_update(&info);
+        }
+    }
+
     fn draw_steam_guard(&mut self, context: &egui::Context, palette: &Palette) {
         let action = {
             let Some(prompt) = &mut self.steam_guard else {
@@ -2193,6 +2494,8 @@ impl eframe::App for App {
         self.tick(context);
         self.handle_drop(context);
         self.drain_bridge();
+        self.drain_update_events(context);
+        self.maybe_show_pending_update();
         self.poll_browser();
         self.draw(context);
         self.request_repaint(context);
