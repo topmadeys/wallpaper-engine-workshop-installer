@@ -18,6 +18,30 @@ use wry::WebViewBuilder;
 const WORKSHOP_URL: &str =
     "https://steamcommunity.com/workshop/browse/?appid=431960&browsesort=trend";
 
+/// Steam's cookie banner sits over the page and its buttons are hard to hit in
+/// the embedded webview. Reject optional cookies as soon as the banner shows.
+const DISMISS_COOKIES_JS: &str = r#"
+(function () {
+    function dismiss() {
+        var nodes = document.querySelectorAll('button, a, [role="button"]');
+        for (var i = 0; i < nodes.length; i++) {
+            var text = (nodes[i].textContent || '').trim().toLowerCase();
+            if (text === 'reject all' || text === 'accept all') {
+                nodes[i].click();
+                return true;
+            }
+        }
+        return false;
+    }
+    if (dismiss()) return;
+    var tries = 0;
+    var timer = setInterval(function () {
+        tries += 1;
+        if (dismiss() || tries > 40) clearInterval(timer);
+    }, 500);
+})();
+"#;
+
 fn main() {
     let mut builder = winit::event_loop::EventLoop::<()>::builder();
     #[cfg(target_os = "windows")]
@@ -81,6 +105,7 @@ impl ApplicationHandler<()> for BrowserApp {
 
         let webview = WebViewBuilder::new_with_web_context(&mut context)
             .with_url(WORKSHOP_URL)
+            .with_initialization_script(DISMISS_COOKIES_JS)
             .with_navigation_handler(|url| {
                 if let Some(id) = workshop::item_id_from_url(&url) {
                     let stdout = std::io::stdout();
@@ -96,6 +121,8 @@ impl ApplicationHandler<()> for BrowserApp {
         match webview {
             Ok(webview) => {
                 self.webview = Some(webview);
+                // Clicks only reach WebView2 once its host window has focus.
+                window.focus_window();
                 self.window = Some(window);
             }
             Err(error) => {
