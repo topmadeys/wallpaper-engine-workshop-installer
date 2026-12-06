@@ -16,7 +16,7 @@ pub fn show(context: &egui::Context, palette: &Palette) {
     painter.rect_stroke(
         inner,
         CornerRadius::same(18),
-        Stroke::new(2.0, palette.accent),
+        Stroke::new(2.0_f32, palette.accent),
         StrokeKind::Inside,
     );
 

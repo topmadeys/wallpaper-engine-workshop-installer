@@ -8,7 +8,7 @@ use crate::theme::{status_color, Palette};
 pub fn card_frame(palette: &Palette) -> Frame {
     Frame::new()
         .fill(palette.card)
-        .stroke(Stroke::new(1.0, palette.border))
+        .stroke(Stroke::new(1.0_f32, palette.border))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(16, 14))
 }
@@ -36,7 +36,7 @@ pub fn badge(ui: &mut Ui, text: &str, color: Color32) {
         rect,
         CornerRadius::same(6),
         color.gamma_multiply(0.16),
-        Stroke::new(1.0, color.gamma_multiply(0.55)),
+        Stroke::new(1.0_f32, color.gamma_multiply(0.55)),
         egui::StrokeKind::Inside,
     );
     ui.painter()
@@ -71,7 +71,7 @@ pub fn error_callout(ui: &mut Ui, error: &FriendlyError, palette: &Palette) {
 pub fn callout(ui: &mut Ui, color: Color32, title: &str, message: &str, palette: &Palette) {
     Frame::new()
         .fill(color.gamma_multiply(0.09))
-        .stroke(Stroke::new(1.0, color.gamma_multiply(0.4)))
+        .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.4)))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(12, 9))
         .show(ui, |ui| {
@@ -115,7 +115,7 @@ pub fn tab_button(
     if selected {
         button = button
             .fill(palette.card)
-            .stroke(Stroke::new(1.0, palette.border));
+            .stroke(Stroke::new(1.0_f32, palette.border));
     } else {
         button = button.fill(Color32::TRANSPARENT).stroke(Stroke::NONE);
     }

@@ -75,45 +75,45 @@ pub fn apply(context: &egui::Context, mode: ThemeMode) {
     visuals.extreme_bg_color = palette.input;
     visuals.faint_bg_color = palette.card;
     visuals.code_bg_color = palette.input;
-    visuals.window_stroke = Stroke::new(1.0, palette.border);
+    visuals.window_stroke = Stroke::new(1.0_f32, palette.border);
     visuals.window_corner_radius = CornerRadius::same(14);
     visuals.menu_corner_radius = CornerRadius::same(10);
     visuals.hyperlink_color = palette.accent;
     visuals.warn_fg_color = palette.warning;
     visuals.error_fg_color = palette.error;
     visuals.selection.bg_fill = palette.accent.gamma_multiply(0.35);
-    visuals.selection.stroke = Stroke::new(1.0, palette.accent);
+    visuals.selection.stroke = Stroke::new(1.0_f32, palette.accent);
 
     let widgets = &mut visuals.widgets;
     widgets.noninteractive.corner_radius = CornerRadius::same(8);
     widgets.noninteractive.bg_fill = palette.panel;
     widgets.noninteractive.weak_bg_fill = palette.panel;
-    widgets.noninteractive.bg_stroke = Stroke::new(1.0, palette.border);
-    widgets.noninteractive.fg_stroke = Stroke::new(1.0, palette.muted);
+    widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, palette.border);
+    widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, palette.muted);
 
     widgets.inactive.corner_radius = CornerRadius::same(8);
     widgets.inactive.bg_fill = palette.card;
     widgets.inactive.weak_bg_fill = palette.card;
-    widgets.inactive.bg_stroke = Stroke::new(1.0, palette.border);
-    widgets.inactive.fg_stroke = Stroke::new(1.0, palette.text);
+    widgets.inactive.bg_stroke = Stroke::new(1.0_f32, palette.border);
+    widgets.inactive.fg_stroke = Stroke::new(1.0_f32, palette.text);
 
     widgets.hovered.corner_radius = CornerRadius::same(8);
     widgets.hovered.bg_fill = palette.card_hover;
     widgets.hovered.weak_bg_fill = palette.card_hover;
-    widgets.hovered.bg_stroke = Stroke::new(1.0, palette.accent);
-    widgets.hovered.fg_stroke = Stroke::new(1.0, palette.text);
+    widgets.hovered.bg_stroke = Stroke::new(1.0_f32, palette.accent);
+    widgets.hovered.fg_stroke = Stroke::new(1.0_f32, palette.text);
 
     widgets.active.corner_radius = CornerRadius::same(8);
     widgets.active.bg_fill = palette.accent_soft;
     widgets.active.weak_bg_fill = palette.accent_soft;
-    widgets.active.bg_stroke = Stroke::new(1.0, palette.accent);
-    widgets.active.fg_stroke = Stroke::new(1.0, palette.text);
+    widgets.active.bg_stroke = Stroke::new(1.0_f32, palette.accent);
+    widgets.active.fg_stroke = Stroke::new(1.0_f32, palette.text);
 
     widgets.open.corner_radius = CornerRadius::same(8);
     widgets.open.bg_fill = palette.accent_soft;
     widgets.open.weak_bg_fill = palette.accent_soft;
-    widgets.open.bg_stroke = Stroke::new(1.0, palette.accent);
-    widgets.open.fg_stroke = Stroke::new(1.0, palette.text);
+    widgets.open.bg_stroke = Stroke::new(1.0_f32, palette.accent);
+    widgets.open.fg_stroke = Stroke::new(1.0_f32, palette.text);
 
     style.visuals = visuals;
     style.spacing.item_spacing = egui::vec2(10.0, 10.0);

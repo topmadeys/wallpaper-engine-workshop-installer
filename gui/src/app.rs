@@ -1530,7 +1530,7 @@ impl App {
         ui.horizontal(|ui| {
             Frame::new()
                 .fill(palette.panel)
-                .stroke(Stroke::new(1.0, palette.border))
+                .stroke(Stroke::new(1.0_f32, palette.border))
                 .corner_radius(egui::CornerRadius::same(9))
                 .inner_margin(Margin::symmetric(4, 4))
                 .show(ui, |ui| {

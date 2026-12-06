@@ -60,7 +60,7 @@ pub fn show(ui: &mut egui::Ui, view: BrowseView<'_>, palette: &Palette) -> Optio
             if view.browser_open {
                 let close_btn = ui.add(
                     Button::new(RichText::new("Close Browser").strong().color(palette.text))
-                        .stroke(Stroke::new(1.0, palette.border))
+                        .stroke(Stroke::new(1.0_f32, palette.border))
                         .min_size(Vec2::new(140.0, 32.0)),
                 );
                 if close_btn.clicked() {
@@ -107,7 +107,7 @@ pub fn show(ui: &mut egui::Ui, view: BrowseView<'_>, palette: &Palette) -> Optio
         for id in view.pending_ids {
             Frame::new()
                 .fill(palette.card)
-                .stroke(Stroke::new(1.0, palette.success.gamma_multiply(0.5)))
+                .stroke(Stroke::new(1.0_f32, palette.success.gamma_multiply(0.5)))
                 .corner_radius(egui::CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(14, 8))
                 .show(ui, |ui| {
@@ -144,7 +144,7 @@ pub fn show(ui: &mut egui::Ui, view: BrowseView<'_>, palette: &Palette) -> Optio
     if !view.browser_open && view.pending_ids.is_empty() {
         Frame::new()
             .fill(palette.panel)
-            .stroke(Stroke::new(1.0, palette.border))
+            .stroke(Stroke::new(1.0_f32, palette.border))
             .corner_radius(egui::CornerRadius::same(8))
             .inner_margin(Margin::symmetric(16, 12))
             .show(ui, |ui| {
@@ -190,7 +190,7 @@ pub fn show(ui: &mut egui::Ui, view: BrowseView<'_>, palette: &Palette) -> Optio
         for item in recent_installed {
             Frame::new()
                 .fill(palette.card)
-                .stroke(Stroke::new(1.0, palette.border))
+                .stroke(Stroke::new(1.0_f32, palette.border))
                 .corner_radius(egui::CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(14, 8))
                 .show(ui, |ui| {

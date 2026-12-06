@@ -32,7 +32,7 @@ pub fn show(context: &egui::Context, toasts: &[Toast], palette: &Palette) -> Vec
 
                     Frame::new()
                         .fill(palette.panel)
-                        .stroke(Stroke::new(1.0, color.gamma_multiply(0.6)))
+                        .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.6)))
                         .corner_radius(12)
                         .inner_margin(Margin::symmetric(14, 12))
                         .show(ui, |ui| {
