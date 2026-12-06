@@ -348,6 +348,7 @@ pub struct PersistedState {
     pub auto_scroll: bool,
     pub queue: Vec<QueueItem>,
     pub history: Vec<HistoryEntry>,
+    pub shortcut_prompted: bool,
 }
 
 impl Default for PersistedState {
@@ -359,6 +360,7 @@ impl Default for PersistedState {
             auto_scroll: true,
             queue: Vec::new(),
             history: Vec::new(),
+            shortcut_prompted: false,
         }
     }
 }

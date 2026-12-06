@@ -9,6 +9,7 @@ mod browser;
 mod errors;
 mod installed;
 mod model;
+mod shortcut;
 mod single_instance;
 mod theme;
 mod ui;

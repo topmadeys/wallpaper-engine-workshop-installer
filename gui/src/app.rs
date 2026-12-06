@@ -23,6 +23,7 @@ use crate::model::{
     HistoryFilter, LogEntry, LogLevel, PersistedState, QueueItem, QueueStatus, SettingsDraft, Tab,
     TestState, ThemeMode, ThemePreference, Toast, ToastAction, ToastKind,
 };
+use crate::shortcut;
 use crate::theme::{self, Palette};
 use crate::ui::{
     browse, drag_overlay, header, history, installed as installed_tab, logs, queue, settings,
@@ -56,6 +57,9 @@ pub struct App {
     update_cancel: Option<Arc<AtomicBool>>,
     pending_update: Option<UpdateInfo>,
     update_dismissed: bool,
+    shortcut_prompted: bool,
+    shortcut_desktop: bool,
+    shortcut_start_menu: bool,
     logo: egui::TextureHandle,
     config_path: PathBuf,
     config: Option<AppConfig>,
@@ -155,6 +159,9 @@ impl App {
             update_cancel: None,
             pending_update: None,
             update_dismissed: false,
+            shortcut_prompted: persisted.shortcut_prompted,
+            shortcut_desktop: true,
+            shortcut_start_menu: true,
             logo,
             config_path,
             config: loaded.resolved,
@@ -1777,6 +1784,9 @@ impl App {
         }
 
         self.draw_update_prompt(context, &palette);
+        if self.update_info.is_none() {
+            self.draw_shortcut_prompt(context, &palette);
+        }
     }
 
     fn draw_tabs(&mut self, ui: &mut egui::Ui, palette: &Palette) {
@@ -2175,6 +2185,105 @@ impl App {
         }
     }
 
+    fn draw_shortcut_prompt(&mut self, context: &egui::Context, palette: &Palette) {
+        if self.shortcut_prompted {
+            return;
+        }
+        let screen = context.screen_rect();
+
+        egui::Area::new(Id::new("shortcut_dim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(context, |ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(190));
+            });
+
+        let mut create = false;
+        let mut skip = false;
+
+        egui::Window::new("Create shortcuts")
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(context, |ui| {
+                ui.set_width(430.0);
+                ui.label(
+                    RichText::new("Add Wallpaper Workshop to your Desktop or Start menu?")
+                        .size(17.0)
+                        .strong()
+                        .color(palette.text),
+                );
+                ui.label(
+                    RichText::new(
+                        "Shortcuts open the app directly. This prompt appears once; you can skip it.",
+                    )
+                    .size(12.0)
+                    .color(palette.muted),
+                );
+                ui.add_space(8.0);
+                ui.checkbox(&mut self.shortcut_desktop, "Desktop shortcut");
+                ui.checkbox(&mut self.shortcut_start_menu, "Start menu shortcut");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let any = self.shortcut_desktop || self.shortcut_start_menu;
+                    let create_button = Button::new(
+                        RichText::new("Create shortcuts")
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(palette.accent)
+                    .stroke(Stroke::NONE)
+                    .min_size(Vec2::new(150.0, 30.0));
+                    if ui.add_enabled(any, create_button).clicked() {
+                        create = true;
+                    }
+                    if ui.button("Not now").clicked() {
+                        skip = true;
+                    }
+                });
+            });
+
+        if create {
+            self.shortcut_prompted = true;
+            match shortcut::create_shortcuts(self.shortcut_desktop, self.shortcut_start_menu) {
+                Ok(paths) => {
+                    let places = paths
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.push_log(LogLevel::Success, "Shortcuts", format!("Created {places}"));
+                    self.push_toast(
+                        ToastKind::Success,
+                        "Shortcuts created",
+                        "Launch Wallpaper Workshop from the Desktop or Start menu.",
+                        None,
+                    );
+                }
+                Err(error) => {
+                    let error = FriendlyError::new(
+                        FailureKind::Disk,
+                        "Could not create shortcuts",
+                        error,
+                        None,
+                    );
+                    self.push_log(
+                        LogLevel::Error,
+                        "Shortcuts",
+                        format!("{}: {}", error.title, single_line(&error.detail)),
+                    );
+                    self.show_error_toast(&error, None);
+                }
+            }
+        } else if skip {
+            self.shortcut_prompted = true;
+        }
+    }
+
     fn draw_update_prompt(&mut self, context: &egui::Context, palette: &Palette) {
         let Some(info) = self.update_info.clone() else {
             return;
@@ -2509,6 +2618,7 @@ impl eframe::App for App {
             auto_scroll: self.auto_scroll,
             queue: self.queue.clone(),
             history: self.history.clone(),
+            shortcut_prompted: self.shortcut_prompted,
         };
         eframe::set_value(storage, eframe::APP_KEY, &state);
     }
@@ -2796,6 +2906,7 @@ mod tests {
                     message: Some("DepotDownloaderMod could not sign in. Check Settings.".to_string()),
                 },
             ],
+            shortcut_prompted: false,
         }
     }
 

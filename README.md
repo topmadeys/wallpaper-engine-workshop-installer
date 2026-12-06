@@ -113,6 +113,13 @@ Queue entries that were active when the app closed are restored as cancelled so
 they cannot silently resume. Closing the window with active downloads asks the
 worker to stop and waits briefly for cleanup.
 
+## First launch
+
+On the first run the app offers to create a **Desktop** shortcut and a
+**Start menu** shortcut (the one under the Windows key). Both are checked by
+default; uncheck either, then choose **Create shortcuts** or **Not now**. The
+prompt appears once and the choice is remembered.
+
 ## Updates
 
 The GUI checks the latest GitHub release on startup. When a newer version exists

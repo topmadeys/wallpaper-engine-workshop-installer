@@ -4548,7 +4548,7 @@ dependencies = [
 
 [[package]]
 name = "wallpaper-workshop-cli"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "anyhow",
  "colored",
@@ -4558,7 +4558,7 @@ dependencies = [
 
 [[package]]
 name = "wallpaper-workshop-gui"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "anyhow",
  "eframe",
@@ -4577,7 +4577,7 @@ dependencies = [
 
 [[package]]
 name = "wallpaper-workshop-installer"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "anyhow",
  "colored",

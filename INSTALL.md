@@ -19,6 +19,10 @@ No `config.toml` is included in the release. On first run the app creates
 one next to the EXE using the local folder you choose; it never contains another
 machine's paths.
 
+The first run also asks whether to create a **Desktop** shortcut and a
+**Start menu** shortcut. Uncheck either one, then choose **Create shortcuts** or
+**Not now**. The prompt is shown once.
+
 ## Requirements
 
 - Windows 10 or newer, 64-bit.
