@@ -216,8 +216,8 @@ it never writes passwords to the activity log.
 ├─ gui/
 │  ├─ Cargo.toml
 │  └─ src/
-│     ├─ main.rs              # eframe entry point
-│     ├─ bin/workshop-browser.rs # Standalone WebView2 browser (own process)
+│     ├─ main.rs              # eframe entry point; also hosts --workshop-browser
+│     ├─ browser.rs           # Embedded WebView2 Workshop browser (child process)
 │     ├─ app.rs               # App state, queue orchestration, persistence
 │     ├─ bridge.rs            # Download worker thread, events, cancellation
 │     ├─ single_instance.rs   # One GUI instance; second launch focuses it
@@ -238,10 +238,10 @@ cargo build --release --workspace
 ```
 
 GitHub Actions runs the same four commands on every push and pull request.
-Pushing a `v*` tag builds a release zip with both binaries and the license
-files. Put `DepotDownloaderMod.exe` and its files in a `DepotDownloaderMod`
-folder next to the executables, or point `depot_downloader_path` at an existing
-copy.
+Pushing a `v*` tag builds a release zip with the single GUI executable and the
+license files. The Workshop browser is embedded in that same executable. Put
+`DepotDownloaderMod.exe` and its files in a `DepotDownloaderMod` folder next to
+the executable, or point `depot_downloader_path` at an existing copy.
 
 ## Credits
 

@@ -1,10 +1,12 @@
-//! Standalone Workshop browser window.
+//! Embedded Workshop browser window.
 //!
-//! Runs in its own process because winit allows one event loop per process and
-//! eframe already owns one in the GUI. Prints each intercepted Workshop ID to
-//! stdout, one per line, and exits when the window closes.
-
-#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+//! The GUI re-launches its own executable with `--workshop-browser` and talks
+//! to this window over stdout. winit allows one event loop per process and
+//! eframe already owns the GUI's loop, so the browser still needs a separate
+//! process even though it ships inside the same executable.
+//!
+//! Prints each intercepted Workshop ID to stdout, one per line, and exits when
+//! the window closes.
 
 use std::io::Write;
 
@@ -42,7 +44,8 @@ const DISMISS_COOKIES_JS: &str = r#"
 })();
 "#;
 
-fn main() {
+/// Runs the browser event loop. Called before the GUI initializes.
+pub fn run() {
     let mut builder = winit::event_loop::EventLoop::<()>::builder();
     #[cfg(target_os = "windows")]
     {

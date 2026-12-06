@@ -1,6 +1,6 @@
 [package]
 name = "wallpaper-workshop-gui"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.81"
 description = "Desktop GUI for the Wallpaper Workshop Installer."
@@ -10,10 +10,6 @@ publish = false
 [[bin]]
 name = "wallpaper-workshop-gui"
 path = "src/main.rs"
-
-[[bin]]
-name = "wallpaper-workshop-browser"
-path = "src/bin/workshop-browser.rs"
 
 [build-dependencies]
 embed-resource = "2.5"

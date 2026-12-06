@@ -525,6 +525,9 @@ fn pump_output<R: Read>(
     let mut reader = BufReader::new(reader);
     let mut chunk = [0_u8; 8192];
     let mut line = Vec::with_capacity(256);
+    // DepotDownloaderMod writes the Steam Guard prompt without a newline and
+    // then blocks on stdin. Detect the partial line so the GUI can answer it.
+    let mut guard_announced = false;
 
     loop {
         let read = reader.read(&mut chunk)?;
@@ -535,20 +538,54 @@ fn pump_output<R: Read>(
         for &byte in &chunk[..read] {
             match byte {
                 b'\n' | b'\r' => {
-                    emit_line(&line, source, signals, observer, echo_output);
+                    emit_line(
+                        &line,
+                        source,
+                        signals,
+                        observer,
+                        echo_output,
+                        !guard_announced,
+                    );
+                    guard_announced = false;
                     line.clear();
                 }
                 _ if line.len() < MAX_LINE_BYTES => line.push(byte),
                 _ => {
-                    emit_line(&line, source, signals, observer, echo_output);
+                    emit_line(
+                        &line,
+                        source,
+                        signals,
+                        observer,
+                        echo_output,
+                        !guard_announced,
+                    );
+                    guard_announced = false;
                     line.clear();
+                }
+            }
+        }
+
+        if !guard_announced && !line.is_empty() {
+            let text = String::from_utf8_lossy(&line);
+            if wants_steam_guard_code(&text) {
+                guard_announced = true;
+                record_signals(&text, signals);
+                if let Some(observer) = observer {
+                    observer.on_steam_guard();
                 }
             }
         }
     }
 
     if !line.is_empty() {
-        emit_line(&line, source, signals, observer, echo_output);
+        emit_line(
+            &line,
+            source,
+            signals,
+            observer,
+            echo_output,
+            !guard_announced,
+        );
     }
 
     Ok(())
@@ -560,6 +597,7 @@ fn emit_line(
     signals: &SteamSignals,
     observer: Option<&dyn DownloadObserver>,
     echo_output: bool,
+    notify_guard: bool,
 ) {
     if bytes.is_empty() {
         return;
@@ -579,7 +617,7 @@ fn emit_line(
         if let Some(percent) = parse_progress_percent(text) {
             observer.on_progress(percent);
         }
-        if guard_prompt {
+        if guard_prompt && notify_guard {
             observer.on_steam_guard();
         }
     }
@@ -733,6 +771,7 @@ mod tests {
     struct Collector {
         lines: Mutex<Vec<(String, OutputSource)>>,
         progress: Mutex<Vec<f32>>,
+        guards: Mutex<Vec<()>>,
     }
 
     impl DownloadObserver for Collector {
@@ -745,6 +784,12 @@ mod tests {
         fn on_progress(&self, percent: f32) {
             if let Ok(mut progress) = self.progress.lock() {
                 progress.push(percent);
+            }
+        }
+
+        fn on_steam_guard(&self) {
+            if let Ok(mut guards) = self.guards.lock() {
+                guards.push(());
             }
         }
     }
@@ -761,6 +806,25 @@ mod tests {
             "STEAM GUARD! Use the Steam Mobile App to confirm your sign in..."
         ));
         assert!(!wants_steam_guard_code("Downloading 10.00%"));
+    }
+
+    #[test]
+    fn partial_steam_guard_prompt_notifies_once() {
+        let collector = Arc::new(Collector::default());
+        let signals = SteamSignals::default();
+        pump_output(
+            Cursor::new(
+                b"STEAM GUARD! Please enter your 2-factor auth code from your authenticator app: ",
+            ),
+            OutputSource::Stdout,
+            &signals,
+            Some(collector.as_ref()),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(collector.guards.lock().unwrap().len(), 1);
+        assert!(signals.steam_guard.load(Ordering::Relaxed));
     }
 
     #[test]

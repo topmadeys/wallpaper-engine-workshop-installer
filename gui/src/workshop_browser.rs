@@ -1,9 +1,9 @@
-//! Control for the standalone Workshop browser process.
+//! Control for the embedded Workshop browser process.
 //!
-//! The browser runs as `wallpaper-workshop-browser.exe` next to the GUI. It
-//! prints intercepted Workshop IDs to stdout and the GUI reads them here.
-//! A separate process is required because winit allows one event loop per
-//! process and eframe already owns the GUI's loop.
+//! The GUI re-launches its own executable with `--workshop-browser`; that
+//! child prints intercepted Workshop IDs to stdout and the GUI reads them
+//! here. A separate process is required because winit allows one event loop
+//! per process and eframe already owns the GUI's loop.
 
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -54,10 +54,7 @@ impl BrowserHandle {
 }
 
 fn browser_program() -> Option<PathBuf> {
-    let path = std::env::current_exe()
-        .ok()?
-        .parent()?
-        .join("wallpaper-workshop-browser.exe");
+    let path = std::env::current_exe().ok()?;
     path.is_file().then_some(path)
 }
 
@@ -78,14 +75,14 @@ pub fn spawn() -> BrowserHandle {
     let Some(program) = browser_program() else {
         set_error(
             &error,
-            "wallpaper-workshop-browser.exe is missing. Build the workspace or place it next to the GUI."
-                .to_string(),
+            "The Workshop browser could not locate the running executable.".to_string(),
         );
         return handle;
     };
 
     let mut command = Command::new(program);
     command
+        .arg("--workshop-browser")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

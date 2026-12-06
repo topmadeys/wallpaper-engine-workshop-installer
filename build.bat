@@ -18,15 +18,14 @@ if %ERRORLEVEL% neq 0 (
 
 copy /y "target\release\wallpaper-workshop-gui.exe" "wallpaper-workshop-gui.exe" >nul
 copy /y "target\release\wallpaper-workshop-installer.exe" "wallpaper-workshop-installer.exe" >nul
-copy /y "target\release\wallpaper-workshop-browser.exe" "wallpaper-workshop-browser.exe" >nul
+del /q "wallpaper-workshop-browser.exe" >nul 2>nul
 
 echo.
 echo ============================================
 echo  Build complete.
 echo.
-echo   GUI : wallpaper-workshop-gui.exe
+echo   GUI : wallpaper-workshop-gui.exe (single exe, browser included)
 echo   CLI : wallpaper-workshop-installer.exe
-echo   Browser : wallpaper-workshop-browser.exe
 echo ============================================
 echo.
 

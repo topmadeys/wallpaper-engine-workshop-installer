@@ -5,6 +5,7 @@
 
 mod app;
 mod bridge;
+mod browser;
 mod errors;
 mod model;
 mod single_instance;
@@ -13,6 +14,13 @@ mod ui;
 mod workshop_browser;
 
 fn main() -> eframe::Result<()> {
+    // The Workshop browser is this same executable, launched as a child
+    // process because winit allows one event loop per process.
+    if std::env::args().nth(1).as_deref() == Some("--workshop-browser") {
+        browser::run();
+        return Ok(());
+    }
+
     let listener = match single_instance::claim() {
         single_instance::Instance::Primary(listener) => listener,
         single_instance::Instance::Secondary => return Ok(()),
