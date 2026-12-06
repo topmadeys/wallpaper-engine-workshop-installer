@@ -92,51 +92,84 @@ pub fn empty_state(ui: &mut Ui, palette: &Palette, title: &str, body: &str) {
     });
 }
 
+/// Tab button with an optional count chip drawn inside the same rectangle.
 pub fn tab_button(
     ui: &mut Ui,
     selected: bool,
     label: &str,
     badge_text: Option<&str>,
-    has_warning: bool,
     palette: &Palette,
 ) -> bool {
-    let font_size = 13.5;
-    let mut text = RichText::new(label).size(font_size);
-    if selected {
-        text = text.strong().color(palette.text);
+    let label_color = if selected {
+        palette.text
     } else {
-        text = text.color(palette.muted);
-    }
+        palette.muted
+    };
+    let font = egui::FontId::proportional(13.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, label_color);
 
-    let mut button = egui::Button::new(text)
-        .corner_radius(CornerRadius::same(7))
-        .min_size(Vec2::new(0.0, 30.0));
+    let badge_color = if selected {
+        palette.accent
+    } else {
+        palette.muted
+    };
+    let badge_galley = badge_text.map(|text| {
+        ui.painter().layout_no_wrap(
+            text.to_owned(),
+            egui::FontId::proportional(11.0),
+            badge_color,
+        )
+    });
+
+    let pad_x = 12.0;
+    let gap = 7.0;
+    let chip_width = badge_galley
+        .as_ref()
+        .map(|chip| chip.size().x + 12.0)
+        .unwrap_or(0.0);
+    let width =
+        pad_x * 2.0 + galley.size().x + chip_width + if chip_width > 0.0 { gap } else { 0.0 };
+
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), egui::Sense::click());
 
     if selected {
-        button = button
-            .fill(palette.card)
-            .stroke(Stroke::new(1.0_f32, palette.border));
-    } else {
-        button = button.fill(Color32::TRANSPARENT).stroke(Stroke::NONE);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(7), palette.card);
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(7),
+            Stroke::new(1.0_f32, palette.border),
+            egui::StrokeKind::Inside,
+        );
+    } else if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(7), palette.card_hover);
     }
 
-    let response = ui.add(button);
-    let clicked = response.clicked();
+    let label_pos = egui::pos2(rect.left() + pad_x, rect.center().y - galley.size().y * 0.5);
+    ui.painter().galley(label_pos, galley, label_color);
 
-    if let Some(badge_str) = badge_text {
-        let badge_color = if selected {
-            palette.accent
-        } else {
-            palette.muted
-        };
-        badge(ui, badge_str, badge_color);
+    if let Some(chip) = badge_galley {
+        let chip_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - pad_x - chip_width * 0.5, rect.center().y),
+            Vec2::new(chip_width, 18.0),
+        );
+        ui.painter().rect(
+            chip_rect,
+            CornerRadius::same(6),
+            badge_color.gamma_multiply(0.16),
+            Stroke::new(1.0_f32, badge_color.gamma_multiply(0.55)),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter()
+            .galley(chip_rect.center() - chip.size() * 0.5, chip, badge_color);
     }
 
-    if has_warning {
-        badge(ui, "!", palette.warning);
-    }
-
-    clicked
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
 pub fn level_badge(ui: &mut Ui, level: LogLevel, palette: &Palette) {

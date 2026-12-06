@@ -44,6 +44,23 @@ pub fn extract_workshop_id(input: &str) -> Option<String> {
     normalize_id(matched.as_str())
 }
 
+/// Extracts a Workshop item ID from a Steam Community item page URL.
+///
+/// Collections and guides share the same URL shape; they fail later with the
+/// normal "no project.json" message instead of being mistaken for a profile.
+pub fn item_id_from_url(url: &str) -> Option<String> {
+    let lowered = url.to_ascii_lowercase();
+    if !lowered.starts_with("https://steamcommunity.com/")
+        && !lowered.starts_with("http://steamcommunity.com/")
+    {
+        return None;
+    }
+    if !lowered.contains("/sharedfiles/filedetails/") {
+        return None;
+    }
+    extract_workshop_id(url)
+}
+
 /// Validates and canonicalizes a numeric workshop ID.
 fn normalize_id(digits: &str) -> Option<String> {
     let value = digits.parse::<u64>().ok()?;

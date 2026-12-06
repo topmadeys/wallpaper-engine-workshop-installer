@@ -24,6 +24,7 @@ jobs:
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item target/release/wallpaper-workshop-gui.exe dist/
           Copy-Item target/release/wallpaper-workshop-installer.exe dist/
+          Copy-Item target/release/wallpaper-workshop-browser.exe dist/
           # DepotDownloaderMod is not committed; users supply their own copy
           # next to the executables. See README "Requirements".
           Copy-Item README.md, LICENSE, THIRD_PARTY.md dist/

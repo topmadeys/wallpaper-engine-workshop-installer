@@ -1547,7 +1547,6 @@ impl App {
                         self.tab == Tab::Queue,
                         Tab::Queue.label(),
                         queue_badge.as_deref(),
-                        false,
                         palette,
                     ) {
                         self.tab = Tab::Queue;
@@ -1563,7 +1562,6 @@ impl App {
                         self.tab == Tab::History,
                         Tab::History.label(),
                         history_badge.as_deref(),
-                        false,
                         palette,
                     ) {
                         self.tab = Tab::History;
@@ -1581,7 +1579,6 @@ impl App {
                         self.tab == Tab::Browse,
                         Tab::Browse.label(),
                         browse_badge.as_deref(),
-                        false,
                         palette,
                     ) {
                         self.tab = Tab::Browse;
@@ -2146,8 +2143,6 @@ fn explorer_argument(path: &Path) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use super::*;
 
     #[derive(Default)]
@@ -2367,23 +2362,5 @@ mod tests {
         let file = draft.to_config_file();
         assert_eq!(file.username, None);
         assert_eq!(file.password, None);
-    }
-
-    #[test]
-    fn browse_tab_label_and_drain_pending() {
-        assert_eq!(Tab::Browse.label(), "Browse");
-
-        let pending_ids = Arc::new(Mutex::new(vec!["123".to_string(), "456".to_string()]));
-        let handle = BrowserHandle {
-            pending_ids: Arc::clone(&pending_ids),
-            close_requested: Arc::new(AtomicBool::new(false)),
-            is_open: Arc::new(AtomicBool::new(true)),
-            error: Arc::new(Mutex::new(None)),
-        };
-
-        assert!(handle.is_alive());
-        let drained = handle.drain_pending();
-        assert_eq!(drained, vec!["123", "456"]);
-        assert!(handle.drain_pending().is_empty());
     }
 }

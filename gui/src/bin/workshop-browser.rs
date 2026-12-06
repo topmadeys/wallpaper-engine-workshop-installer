@@ -1,0 +1,115 @@
+//! Standalone Workshop browser window.
+//!
+//! Runs in its own process because winit allows one event loop per process and
+//! eframe already owns one in the GUI. Prints each intercepted Workshop ID to
+//! stdout, one per line, and exits when the window closes.
+
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
+use std::io::Write;
+
+use wallpaper_workshop_installer::workshop;
+use winit::application::ApplicationHandler;
+use winit::event::WindowEvent;
+use winit::event_loop::ActiveEventLoop;
+use winit::window::{Window, WindowAttributes};
+use wry::WebViewBuilder;
+
+const WORKSHOP_URL: &str =
+    "https://steamcommunity.com/workshop/browse/?appid=431960&browsesort=trend";
+
+fn main() {
+    let mut builder = winit::event_loop::EventLoop::<()>::builder();
+    #[cfg(target_os = "windows")]
+    {
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+        builder.with_any_thread(true);
+    }
+
+    let event_loop = match builder.build() {
+        Ok(event_loop) => event_loop,
+        Err(error) => {
+            eprintln!("EventLoop creation failed: {error}");
+            std::process::exit(1);
+        }
+    };
+
+    let mut app = BrowserApp {
+        window: None,
+        webview: None,
+    };
+    if let Err(error) = event_loop.run_app(&mut app) {
+        eprintln!("Browser event loop error: {error}");
+    }
+}
+
+struct BrowserApp {
+    window: Option<Window>,
+    webview: Option<wry::WebView>,
+}
+
+impl ApplicationHandler<()> for BrowserApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+
+        let attrs = WindowAttributes::default()
+            .with_title("Workshop Browser - Wallpaper Engine")
+            .with_inner_size(winit::dpi::LogicalSize::new(1_100u32, 760u32))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(640u32, 480u32));
+
+        let window = match event_loop.create_window(attrs) {
+            Ok(window) => window,
+            Err(error) => {
+                eprintln!("Failed to create window: {error}");
+                event_loop.exit();
+                return;
+            }
+        };
+
+        let webview = WebViewBuilder::new()
+            .with_url(WORKSHOP_URL)
+            .with_navigation_handler(|url| {
+                if let Some(id) = workshop::item_id_from_url(&url) {
+                    let stdout = std::io::stdout();
+                    let mut lock = stdout.lock();
+                    let _ = writeln!(lock, "{id}");
+                    let _ = lock.flush();
+                }
+                // Keep the browse page open; the item is queued by the GUI.
+                workshop::item_id_from_url(&url).is_none()
+            })
+            .build(&window);
+
+        match webview {
+            Ok(webview) => {
+                self.webview = Some(webview);
+                self.window = Some(window);
+            }
+            Err(error) => {
+                eprintln!(
+                    "WebView2 failed to initialize: {error}. Check if Microsoft Edge WebView2 Runtime is installed."
+                );
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: winit::window::WindowId,
+        event: WindowEvent,
+    ) {
+        if let WindowEvent::CloseRequested = event {
+            event_loop.exit();
+        }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // wry wants the webview dropped before its window.
+        self.webview = None;
+        self.window = None;
+    }
+}

@@ -11,6 +11,10 @@ publish = false
 name = "wallpaper-workshop-gui"
 path = "src/main.rs"
 
+[[bin]]
+name = "wallpaper-workshop-browser"
+path = "src/bin/workshop-browser.rs"
+
 [dependencies]
 wallpaper-workshop-installer = { path = ".." }
 anyhow = "1.0"

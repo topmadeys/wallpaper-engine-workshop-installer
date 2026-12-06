@@ -210,6 +210,7 @@ it never writes passwords to the activity log.
 │  ├─ Cargo.toml
 │  └─ src/
 │     ├─ main.rs              # eframe entry point
+│     ├─ bin/workshop-browser.rs # Standalone WebView2 browser (own process)
 │     ├─ app.rs               # App state, queue orchestration, persistence
 │     ├─ bridge.rs            # Download worker thread, events, cancellation
 │     ├─ single_instance.rs   # One GUI instance; second launch focuses it
