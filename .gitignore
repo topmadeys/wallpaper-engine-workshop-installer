@@ -5,5 +5,4 @@ Cargo.lock.bak
 /config.toml
 /err.txt
 /out.txt
-/OpenCode-Unlimited/
 *.WebView2/
