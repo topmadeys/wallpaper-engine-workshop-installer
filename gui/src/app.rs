@@ -500,7 +500,8 @@ impl App {
         }
 
         if added > 0 {
-            self.tab = Tab::Queue;
+            // Stay on the current tab; the toast and the queue badge already
+            // confirm the item was accepted.
             self.push_toast(
                 ToastKind::Info,
                 "Added to queue",
@@ -2740,6 +2741,9 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(browser) = self.browser.take() {
+            browser.close();
+        }
         self.cancel_all();
     }
 }
