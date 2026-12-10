@@ -101,7 +101,8 @@ a quick Light/Dark toggle.
    with its preview and title. Open the folder, open the Workshop page, refresh
    the list, or delete a wallpaper after a confirmation dialog. The scan runs in
    the background and thumbnails decode a few per frame, so a large library
-   opens without freezing the window.
+   opens without freezing the window. The grid fits its column count to the
+   window width, so every card stays visible and clickable at the minimum size.
 
 **Browse** opens the Wallpaper Engine Workshop in an embedded WebView2 window
 inside the app. Workshop items you open there are collected in the Browse tab so

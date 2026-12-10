@@ -88,17 +88,42 @@ pub fn show(ui: &mut Ui, view: InstalledView<'_>, palette: &Palette) -> Option<I
         .id_salt("installed_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(12.0, 12.0);
+            // Fit whole cards to the pane instead of a fixed 184 px tile. The
+            // reserved 14 px covers the floating scrollbar; without it the
+            // rightmost card sits partly under the bar on a narrow window.
+            const GAP: f32 = 12.0;
+            // Card frame: 10 px inner margin on both sides plus a 1 px stroke
+            // that egui adds outside the requested width.
+            const CARD_PADDING: f32 = 22.0;
+            const MIN_IMAGE: f32 = 96.0;
+            const MAX_IMAGE: f32 = 184.0;
+            const MIN_CARD: f32 = 148.0;
 
-                for item in view.items {
-                    if let Some(item_action) =
-                        tile(ui, item, view.previews, &mut preview_budget, palette)
-                    {
-                        action = Some(item_action);
+            let available = (ui.available_width() - 14.0).max(MIN_CARD);
+            let columns = (((available + GAP) / (MIN_CARD + GAP)).floor() as usize)
+                .clamp(1, view.items.len());
+            let image_width = ((available - GAP * (columns - 1) as f32) / columns as f32
+                - CARD_PADDING)
+                .clamp(MIN_IMAGE, MAX_IMAGE);
+
+            for row in view.items.chunks(columns) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = GAP;
+                    for item in row {
+                        if let Some(item_action) = tile(
+                            ui,
+                            item,
+                            view.previews,
+                            &mut preview_budget,
+                            image_width,
+                            palette,
+                        ) {
+                            action = Some(item_action);
+                        }
                     }
-                }
-            });
+                });
+                ui.add_space(GAP);
+            }
         });
 
     action
@@ -109,10 +134,10 @@ fn tile(
     item: &InstalledItem,
     previews: &mut HashMap<PathBuf, Option<egui::TextureHandle>>,
     preview_budget: &mut usize,
+    tile_width: f32,
     palette: &Palette,
 ) -> Option<InstalledAction> {
     let mut action = None;
-    let tile_width = 184.0;
 
     Frame::new()
         .fill(palette.card)
@@ -164,8 +189,9 @@ fn tile(
                 ui.label(RichText::new(subtitle).size(11.0).color(palette.muted));
                 ui.add_space(5.0);
 
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+                // Wraps instead of overflowing when the card is narrow.
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
 
                     if small_button(ui, "Open", palette).clicked() {
                         action = Some(InstalledAction::OpenFolder(item.path.clone()));
@@ -198,7 +224,7 @@ fn small_button(ui: &mut Ui, text: &str, palette: &Palette) -> egui::Response {
         Button::new(RichText::new(text).size(11.0).color(color))
             .fill(palette.input)
             .stroke(Stroke::new(1.0_f32, palette.border))
-            .min_size(Vec2::new(54.0, 24.0)),
+            .min_size(Vec2::new(46.0, 24.0)),
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
