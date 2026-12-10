@@ -171,23 +171,12 @@ impl ConfigFile {
 
 /// Resolves the default location for `config.toml`.
 ///
-/// An existing file in the current working directory takes precedence, which
-/// keeps `cargo run` convenient during development. Otherwise the file lives
-/// next to the executable, with a short ancestor search so a GUI built into
-/// `target/release` finds the workspace root's configuration during
-/// development. The ancestor search is only a fallback; it never overrides an
-/// existing file next to the executable.
+/// The file lives next to the executable, with a short ancestor search so a
+/// GUI built into `target/release` finds the workspace root's configuration
+/// during development. The current working directory is deliberately not
+/// consulted: a planted `config.toml` in whatever folder the app is launched
+/// from must never choose which executable the downloader runs.
 pub fn default_config_path() -> PathBuf {
-    let current_dir_config = std::env::current_dir()
-        .ok()
-        .map(|directory| directory.join("config.toml"));
-
-    if let Some(path) = &current_dir_config {
-        if path.is_file() {
-            return path.clone();
-        }
-    }
-
     if let Ok(executable) = std::env::current_exe() {
         if let Some(directory) = executable.parent() {
             let next_to_executable = directory.join("config.toml");
@@ -206,7 +195,7 @@ pub fn default_config_path() -> PathBuf {
         }
     }
 
-    current_dir_config.unwrap_or_else(|| PathBuf::from("config.toml"))
+    PathBuf::from("config.toml")
 }
 
 /// Loads and validates the configuration, creating a commented template on

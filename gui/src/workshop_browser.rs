@@ -13,7 +13,6 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 /// Handle returned to the egui app after the browser process starts.
-#[derive(Clone)]
 pub struct BrowserHandle {
     /// Workshop IDs that the browser has intercepted, not yet enqueued.
     pub pending_ids: Arc<Mutex<Vec<String>>>,
@@ -50,6 +49,12 @@ impl BrowserHandle {
     pub fn take_error(&self) -> Option<String> {
         let mut guard = self.error.lock().unwrap_or_else(|e| e.into_inner());
         guard.take()
+    }
+}
+
+impl Drop for BrowserHandle {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

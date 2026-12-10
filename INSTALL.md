@@ -156,7 +156,7 @@ must be writable, so avoid `C:\Program Files` unless you run the app elevated.
 | Steam Guard dialog does not appear | Open **Settings -> Test configuration** and confirm a username and password are set. Without a password the GUI cannot answer the login prompt. |
 | Steam Guard code rejected | Codes expire. Install the item again and enter the newly requested code. |
 | Settings will not save | Both paths must exist. `myprojects` must be writable. |
-| Wrong `config.toml` used | The app prefers a `config.toml` in the current directory, then next to the EXE. Start the EXE from its own folder, or use the CLI `--config <PATH>`. |
+| Wrong `config.toml` used | The app uses `config.toml` next to the EXE, then a short ancestor search. The working directory is ignored. Use the CLI `--config <PATH>` for a specific file. |
 | "Could not open folder" | The path moved or the drive letter changed. Fix it in Settings or History. |
 
 ## Uninstall

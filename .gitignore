@@ -6,3 +6,5 @@ Cargo.lock.bak
 /err.txt
 /out.txt
 *.WebView2/
+
+/cache/

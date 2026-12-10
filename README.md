@@ -198,9 +198,11 @@ processes. Prefer the interactive prompt or a protected `config.toml`.
 
 The CLI and GUI look for `config.toml` in this order:
 
-1. `config.toml` in the current working directory.
-2. `config.toml` next to the executable.
-3. Up to three parent folders of the executable (development convenience).
+1. `config.toml` next to the executable.
+2. Up to three parent folders of the executable (development convenience).
+
+The current working directory is ignored. Start the CLI with `-c <PATH>` to
+use a specific file.
 
 On first run a commented template is created with an empty `myprojects_path`,
 but an existing file is never overwritten. Set the path to your own Wallpaper

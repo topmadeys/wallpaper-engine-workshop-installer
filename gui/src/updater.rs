@@ -21,6 +21,11 @@ use sha2::{Digest, Sha256};
 const API_URL: &str =
     "https://api.github.com/repos/topmadeys/wallpaper-engine-workshop-installer/releases/latest";
 const USER_AGENT: &str = "wallpaper-workshop-updater";
+const RELEASE_DOWNLOAD_PREFIX: &str =
+    "https://github.com/topmadeys/wallpaper-engine-workshop-installer/releases/download/";
+// Update payloads are ~10 MB; these ceilings exist only to stop ZIP bombs.
+const MAX_ARCHIVE_ENTRIES: usize = 10_000;
+const MAX_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct UpdateInfo {
@@ -111,8 +116,14 @@ fn check_latest(current: &str) -> Result<Option<UpdateInfo>, String> {
     let asset = release
         .assets
         .iter()
-        .find(|asset| asset.name.starts_with("wallpaper-workshop-") && asset.name.ends_with(".zip"))
-        .ok_or_else(|| format!("Release v{latest} has no Windows ZIP asset."))?;
+        .find(|asset| {
+            asset.name.starts_with("wallpaper-workshop-")
+                && asset.name.ends_with(".zip")
+                && asset
+                    .browser_download_url
+                    .starts_with(RELEASE_DOWNLOAD_PREFIX)
+        })
+        .ok_or_else(|| format!("Release v{latest} has no trusted Windows ZIP asset."))?;
 
     Ok(Some(UpdateInfo {
         version: latest,
@@ -229,15 +240,21 @@ fn download_and_stage(
     writer.flush()?;
     drop(writer);
 
-    if let Some(expected) = expected_sha256(&info.digest) {
-        let actual = hex_bytes(&hasher.finalize());
-        if actual != expected {
-            let _ = fs::remove_file(&part_path);
-            let _ = fs::remove_dir_all(&stage);
-            return Err(DownloadError::Failed(format!(
-                "The update download failed its SHA256 check (expected {expected}, got {actual}). Try again."
-            )));
-        }
+    let Some(expected) = expected_sha256(&info.digest) else {
+        let _ = fs::remove_file(&part_path);
+        let _ = fs::remove_dir_all(&stage);
+        return Err(DownloadError::Failed(
+            "The update cannot be verified: the release has no SHA256 digest. Update cancelled."
+                .to_string(),
+        ));
+    };
+    let actual = hex_bytes(&hasher.finalize());
+    if actual != expected {
+        let _ = fs::remove_file(&part_path);
+        let _ = fs::remove_dir_all(&stage);
+        return Err(DownloadError::Failed(format!(
+            "The update download failed its SHA256 check (expected {expected}, got {actual}). Try again."
+        )));
     }
 
     fs::rename(&part_path, &zip_path)?;
@@ -260,6 +277,13 @@ fn extract_zip(zip_path: &Path, destination: &Path) -> Result<(), DownloadError>
     let mut archive = zip::ZipArchive::new(BufReader::new(file))
         .map_err(|error| DownloadError::Failed(format!("Could not read update ZIP: {error}")))?;
 
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(DownloadError::Failed(format!(
+            "The update ZIP has more than {MAX_ARCHIVE_ENTRIES} entries. Update cancelled."
+        )));
+    }
+
+    let mut extracted = 0_u64;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(|error| {
             DownloadError::Failed(format!("Could not read update ZIP entry: {error}"))
@@ -278,7 +302,14 @@ fn extract_zip(zip_path: &Path, destination: &Path) -> Result<(), DownloadError>
             fs::create_dir_all(parent)?;
         }
         let mut writer = BufWriter::new(fs::File::create(&output)?);
-        std::io::copy(&mut entry, &mut writer)?;
+        let remaining = MAX_EXTRACTED_BYTES.saturating_sub(extracted);
+        let copied = std::io::copy(&mut (&mut entry).take(remaining + 1), &mut writer)?;
+        if copied > remaining {
+            return Err(DownloadError::Failed(format!(
+                "The update ZIP expands past {MAX_EXTRACTED_BYTES} bytes. Update cancelled."
+            )));
+        }
+        extracted = extracted.saturating_add(copied);
         writer.flush()?;
     }
 

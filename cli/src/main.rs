@@ -371,8 +371,8 @@ EXAMPLES:
     wallpaper-workshop-installer --config D:/Tools/config.toml
 
 CONFIG:
-    On first run, a config.toml is created next to the executable (or in the
-    current directory if one already exists there). Relative paths inside it
+    On first run, a config.toml is created next to the executable (or three
+    folders above it during development). Relative paths inside it
     are resolved from the config file's folder.
 
 NOTES:

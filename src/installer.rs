@@ -349,7 +349,18 @@ fn swap_into_place(staged: &Path, target: &Path) -> Result<()> {
         }
         Err(error) => {
             if existed {
-                let _ = fs::rename(&backup, target);
+                if let Err(restore_error) = fs::rename(&backup, target) {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "could not move the completed installation `{}` into place at `{}`; \
+                             the previous installation is preserved at `{}`, but restoring it failed: \
+                             {restore_error}",
+                            staged.display(),
+                            target.display(),
+                            backup.display()
+                        )
+                    });
+                }
             }
             Err(error).with_context(|| {
                 format!(
@@ -372,7 +383,8 @@ fn sweep_stale_install_temp(parent: &Path) {
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with('.') || !name.contains(".installing-") {
+        let is_replaced = name.contains(".replaced-");
+        if !name.starts_with('.') || !(name.contains(".installing-") || is_replaced) {
             continue;
         }
         let Ok(metadata) = entry.metadata() else {
@@ -384,7 +396,13 @@ fn sweep_stale_install_temp(parent: &Path) {
         let Ok(age) = SystemTime::now().duration_since(modified) else {
             continue;
         };
-        if age > MAX_AGE {
+        // A failed restore leaves the only copy in the backup; keep it longer.
+        let max_age = if is_replaced {
+            Duration::from_secs(7 * 24 * 60 * 60)
+        } else {
+            MAX_AGE
+        };
+        if age > max_age {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
