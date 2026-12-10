@@ -43,6 +43,11 @@ can answer a Steam Guard code: the CLI reads it from the terminal, the GUI
 shows a code dialog when the downloader asks for one. Only enter a shared
 account password into Steam itself, never into a third-party page.
 
+Working accounts - Feel free to contribute
+```text
+michelle5231:22vetlkasn3naks9f
+```
+
 ## Build and run
 
 From the workspace root:
