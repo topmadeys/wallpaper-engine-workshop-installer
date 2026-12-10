@@ -16,8 +16,11 @@ if %ERRORLEVEL% neq 0 (
     exit /b %ERRORLEVEL%
 )
 
-copy /y "target\release\wallpaper-workshop-gui.exe" "wallpaper-workshop-gui.exe" >nul
-copy /y "target\release\wallpaper-workshop-installer.exe" "wallpaper-workshop-installer.exe" >nul
+set "TARGET_DIR=target"
+if defined CARGO_TARGET_DIR set "TARGET_DIR=%CARGO_TARGET_DIR%"
+
+copy /y "%TARGET_DIR%\release\wallpaper-workshop-gui.exe" "wallpaper-workshop-gui.exe" >nul
+copy /y "%TARGET_DIR%\release\wallpaper-workshop-installer.exe" "wallpaper-workshop-installer.exe" >nul
 del /q "wallpaper-workshop-browser.exe" >nul 2>nul
 
 echo.

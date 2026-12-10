@@ -68,6 +68,11 @@ target\release\wallpaper-workshop-gui.exe
 repository root. The published release is built from that script, not from a
 bare `cargo build`.
 
+To keep the multi-gigabyte compiler cache on another drive, set
+`CARGO_TARGET_DIR` (for example `D:\Cache\cargo-target`) in the user
+environment. Cargo reuses that folder for every build, and `build.bat` copies
+the executables from it when the variable is set.
+
 Optional: build a CLI with the static C runtime for easier copying between
 machines:
 
