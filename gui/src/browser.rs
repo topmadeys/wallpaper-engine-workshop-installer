@@ -23,57 +23,151 @@ const WORKSHOP_URL: &str =
 /// Steam's cookie banner sits over the page and its buttons are hard to hit in
 /// the embedded webview. Reject optional cookies as soon as the banner shows.
 ///
-/// The banner text is localized, so the script finds it by the stable
-/// `cookiepreferences` link instead of English button labels, then clicks the
-/// last button (Reject All in every Steam locale).
+/// The banner text and its hashed class names change per locale and per Steam
+/// build, so the script keys off the stable `cookiepreferences` link: it walks
+/// up to the overlay root, clicks the reject button, and then hides the root so
+/// a Steam build that ignores the click still cannot block the page.
 const DISMISS_COOKIES_JS: &str = r#"
 (function () {
-    function cookieDialog() {
-        var link = document.querySelector('a[href*="cookiepreferences"]');
-        if (link) {
-            var dialog = link.closest('dialog');
-            if (dialog) return dialog;
-        }
+    'use strict';
+    if (window.__wwCookieGuard) return;
+    window.__wwCookieGuard = true;
 
-        var dialogs = document.querySelectorAll('dialog');
-        for (var i = 0; i < dialogs.length; i++) {
-            var text = (dialogs[i].textContent || '').toLowerCase();
-            if (text.indexOf('cookie') >= 0 && dialogs[i].querySelector('button')) {
-                return dialogs[i];
-            }
-        }
-        return null;
+    // Reject labels across the locales Steam serves. The last button is the
+    // reject button in every locale seen so far, so it stays the fallback.
+    var REJECT = /(reject|decline|deny|refuse|necessary|essential|ablehnen|notwendig|refuser|nécessaire|rechazar|necesarias|rifiuta|necessari|recusar|necessários|отклон|отказ|необходим|odrzu|niezbędn|reddet|gerekli|拒绝|拒絕|拒否|거부|필수|kun nødvendige|endast nödvändiga|vain tarpeelliset|alleen noodzakelijke|samo neophodn|csak a szükséges|hanya yang diperlukan|chỉ cần thiết)/i;
+
+    function bannerLink() {
+        return document.querySelector('a[href*="cookiepreferences" i]');
     }
 
-    function dismiss() {
-        var dialog = cookieDialog();
-        if (dialog) {
-            var buttons = dialog.querySelectorAll('button');
-            if (buttons.length > 0) {
-                buttons[buttons.length - 1].click();
-            }
-            try { dialog.close(); } catch (error) {}
-            dialog.style.display = 'none';
-            return true;
-        }
+    // The banner is not always a <dialog> and its class names are hashed, so
+    // find the overlay by walking up from the stable cookie-settings link.
+    function bannerRoot(link) {
+        var dialog = link.closest('dialog');
+        if (dialog) return dialog;
 
-        var nodes = document.querySelectorAll('button, [role="button"]');
-        for (var i = 0; i < nodes.length; i++) {
-            var text = (nodes[i].textContent || '').trim().toLowerCase();
-            if (text === 'reject all' || text === 'accept all') {
-                nodes[i].click();
+        var node = link;
+        var withButtons = null;
+        while (node && node !== document.body && node !== document.documentElement) {
+            var style = getComputedStyle(node);
+            var rect = node.getBoundingClientRect();
+            var overlay = style.position === 'fixed' || style.position === 'sticky';
+            var wide = rect.width >= innerWidth * 0.5 && rect.height >= 60;
+            var hasButtons = node.querySelector('button, [role="button"]');
+            if ((overlay || wide) && hasButtons) {
+                return node;
+            }
+            if (hasButtons) {
+                withButtons = node;
+            }
+            node = node.parentElement;
+        }
+        return withButtons || link.parentElement;
+    }
+
+    function clickReject(root) {
+        var buttons = root.querySelectorAll('button, [role="button"]');
+        var fallback = null;
+        for (var i = 0; i < buttons.length; i++) {
+            var button = buttons[i];
+            if (button.disabled) continue;
+            if (REJECT.test((button.textContent || '').trim())) {
+                button.click();
                 return true;
             }
+            fallback = button;
+        }
+        if (fallback) {
+            fallback.click();
+            return true;
         }
         return false;
     }
 
-    if (dismiss()) return;
-    var tries = 0;
-    var timer = setInterval(function () {
-        tries += 1;
-        if (dismiss() || tries > 150) clearInterval(timer);
-    }, 400);
+    function dismiss() {
+        var link = bannerLink();
+        var root = null;
+
+        if (link) {
+            root = bannerRoot(link);
+        } else {
+            var dialogs = document.querySelectorAll('dialog[open], [role="dialog"]');
+            for (var i = 0; i < dialogs.length; i++) {
+                if (/cookie/i.test(dialogs[i].textContent || '')) {
+                    root = dialogs[i];
+                    break;
+                }
+            }
+        }
+        if (!root) return false;
+
+        clickReject(root);
+        if (root.tagName === 'DIALOG') {
+            try { root.close(); } catch (error) {}
+        }
+
+        // Some Steam builds keep the overlay in the top layer after a failed
+        // click, so hide it and release any scroll lock it applied. Never hide
+        // a node that also carries the page: an inline banner can share a
+        // wrapper with the content, and the click above is enough there.
+        var carriesPage = root.querySelector(
+            '#application_config, #mainContents, #workshop_browse, .workshopBrowseItems'
+        );
+        if (!carriesPage) {
+            root.style.setProperty('display', 'none', 'important');
+            root.setAttribute('aria-hidden', 'true');
+        }
+        document.documentElement.style.setProperty('overflow', 'auto', 'important');
+        if (document.body) {
+            document.body.style.setProperty('overflow', 'auto', 'important');
+        }
+        return true;
+    }
+
+    function sweep() {
+        try { dismiss(); } catch (error) {}
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', sweep, { once: true });
+    } else {
+        sweep();
+    }
+    window.addEventListener('load', sweep, { once: true });
+    window.addEventListener('pageshow', sweep);
+
+    // The banner can arrive after first paint or return after a soft
+    // navigation. Watch additions cheaply, with a slow timer as a backstop.
+    var pending = false;
+    var observer = new MutationObserver(function (records) {
+        if (pending) return;
+        for (var i = 0; i < records.length; i++) {
+            var added = records[i].addedNodes;
+            for (var j = 0; j < added.length; j++) {
+                var node = added[j];
+                if (node.nodeType !== 1) continue;
+                if ((node.matches && node.matches('dialog, [role="dialog"]')) ||
+                    (node.querySelector &&
+                        node.querySelector('a[href*="cookiepreferences" i], dialog, [role="dialog"]'))) {
+                    pending = true;
+                    setTimeout(function () { pending = false; sweep(); }, 100);
+                    return;
+                }
+            }
+        }
+    });
+    function observe() {
+        if (document.documentElement) {
+            observer.observe(document.documentElement, { childList: true, subtree: true });
+        }
+    }
+    if (document.documentElement) {
+        observe();
+    } else {
+        document.addEventListener('DOMContentLoaded', observe, { once: true });
+    }
+    setInterval(sweep, 1500);
 })();
 "#;
 
@@ -141,7 +235,7 @@ impl ApplicationHandler<()> for BrowserApp {
 
         let webview = WebViewBuilder::new_with_web_context(&mut context)
             .with_url(WORKSHOP_URL)
-            .with_initialization_script(DISMISS_COOKIES_JS)
+            .with_initialization_script_for_main_only(DISMISS_COOKIES_JS, false)
             .with_navigation_handler(|url| {
                 if let Some(id) = workshop::item_id_from_url(&url) {
                     let stdout = std::io::stdout();
