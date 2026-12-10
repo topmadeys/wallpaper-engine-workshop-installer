@@ -27,6 +27,10 @@ error mapping, and installation behave the same way.
 - A Steam account that owns Wallpaper Engine. Its workshop depots are part of a
   paid app, so anonymous sessions are normally rejected with `AccessDenied`.
   Shared community accounts are covered in [Steam account](#steam-account).
+- Microsoft Edge WebView2 Runtime for the embedded Workshop browser. It ships
+  with current Windows 10 and 11 installs and is not bundled here.
+- .NET 9 runtime (x64) for DepotDownloaderMod. The downloader included in the
+  release package will not start without it.
 
 ## Steam account
 
@@ -60,6 +64,10 @@ target\release\wallpaper-workshop-installer.exe
 target\release\wallpaper-workshop-gui.exe
 ```
 
+`build.bat` runs the workspace release build and copies both executables to the
+repository root. The published release is built from that script, not from a
+bare `cargo build`.
+
 Optional: build a CLI with the static C runtime for easier copying between
 machines:
 
@@ -86,18 +94,29 @@ a quick Light/Dark toggle.
 4. Use the collapsible **Activity** panel for color-coded logs, copy/clear, and
    auto-scroll.
 5. **History** records successful and failed installs. Search by title, ID, or
-   error text, filter by status, retry, or open the installed folder.
+   error text, filter by status, retry, or open the installed folder. Search
+   covers the whole history; the list renders the newest 100 matches at a time
+   so a long history keeps scrolling smoothly.
 6. **Installed** scans `myprojects` and shows every wallpaper as a rounded tile
    with its preview and title. Open the folder, open the Workshop page, refresh
-   the list, or delete a wallpaper after a confirmation dialog.
+   the list, or delete a wallpaper after a confirmation dialog. The scan runs in
+   the background and thumbnails decode a few per frame, so a large library
+   opens without freezing the window.
+
+**Browse** opens the Wallpaper Engine Workshop in an embedded WebView2 window
+inside the app. Workshop items you open there are collected in the Browse tab so
+you can add them to the queue, and Steam's cookie banner is rejected
+automatically in every locale, including builds that draw it outside a standard
+dialog.
 
 Settings edits the same `config.toml` as the CLI. Paths must exist before saving;
 saving validates both paths, including a write test on the `myprojects` folder.
 Credentials are optional, but a password without a username is rejected. The
 GUI saves the Steam password to Windows Credential Manager and only falls back
-to plain text in `config.toml` if the credential store rejects it. **Test
-configuration** checks completeness and path validity; it does not perform a
-live Steam login.
+to plain text in `config.toml` if the credential store rejects it. When a
+username is set, **Forget saved** clears the stored password from Windows
+Credential Manager and from `config.toml` in one step. **Test configuration**
+checks completeness and path validity; it does not perform a live Steam login.
 
 Only one GUI instance runs per session. Launching it again focuses the open
 window instead of starting a second copy. A restored window that would open
@@ -111,7 +130,9 @@ The window size, position, theme choice, queue, and history are remembered in:
 
 Queue entries that were active when the app closed are restored as cancelled so
 they cannot silently resume. Closing the window with active downloads asks the
-worker to stop and waits briefly for cleanup.
+worker to stop and waits briefly for cleanup. A job that has already started
+installing is never force-closed: the app waits for the folder swap to finish,
+so closing the window cannot leave a half-installed wallpaper behind.
 
 ## First launch
 
@@ -126,8 +147,14 @@ The GUI checks the latest GitHub release on startup. When a newer version exists
 a dark-overlay dialog offers **Update** and **Cancel**:
 
 - **Update** downloads the release ZIP to a temporary folder, shows progress,
-  then replaces the app and restarts it. Settings and history are kept.
+  verifies the asset's SHA256 digest when GitHub publishes one, then replaces
+  the app and restarts it. Settings and history are kept. An open Workshop
+  browser is closed first, because Windows locks the running executable.
 - **Cancel** skips the update for this session.
+
+The replacement retries a failed copy a few times before relaunching the current
+version, and the downloaded ZIP is kept until the copy succeeds. Update folders
+left by an interrupted download are cleaned from `%TEMP%` on the next start.
 
 The install folder must be writable. If the app sits in `C:\Program Files`,
 move it to a user folder or run it elevated. Debug builds skip the check unless
@@ -153,11 +180,13 @@ OPTIONS:
 ```
 
 At the prompt, paste a full Workshop URL or a numeric published-file ID. Type
-`exit`, `quit`, or `q` to stop. The CLI inherits the terminal's stdin, so it can
-answer DepotDownloaderMod's interactive password and Steam Guard prompts.
+`exit`, `quit`, or `q` to stop. With no saved password the CLI inherits the
+terminal, so DepotDownloaderMod can ask for the password and a Steam Guard code
+directly. If `config.toml` has a password, the CLI sends it over stdin instead
+of the command line and forwards what you type for the Steam Guard prompt.
 
-Passing `--password` on the command line can expose it to other local processes.
-Prefer the interactive prompt or a protected `config.toml`.
+Passing `--password` on the command line can still expose it to other local
+processes. Prefer the interactive prompt or a protected `config.toml`.
 
 ## Configuration
 
@@ -185,7 +214,9 @@ myprojects_path = "<SteamLibrary>/steamapps/common/wallpaper_engine/projects/myp
 ```
 
 The GUI preserves comments and formatting around the fields it writes, and
-validates the resolved paths before saving.
+validates the resolved paths before saving. Saves go to a temporary file that is
+renamed over `config.toml`, so a crash during a save cannot leave a truncated
+config behind.
 
 ## How an install works
 
@@ -198,6 +229,8 @@ validates the resolved paths before saving.
    history entry.
 5. The project is copied to `myprojects\<title>_<workshop-id>\`, replacing an
    existing folder with the same name. The CLI and GUI use the same name.
+6. An existing installation is moved aside before the swap. If the final rename
+   fails, the old folder is restored instead of being deleted.
 
 Downloads are processed one at a time.
 
@@ -210,20 +243,25 @@ Downloads are processed one at a time.
 | "Could not open folder" | The configured or recorded path no longer exists. Fix it in Settings or History. |
 | Settings will not save | Both configured paths must exist and point at the downloader executable and `myprojects` directory. |
 | Wrong `config.toml` used | Start the program from the folder containing the intended file, or use `--config <PATH>` with the CLI. |
+| Workshop browser is blank or white | Install or repair the Microsoft Edge WebView2 Runtime. |
+| DepotDownloaderMod exits immediately | Install the .NET 9 x64 runtime, then retry. |
+| Update reports a failed SHA256 check | The download was corrupted or an old release asset was replaced. Choose **Update** again; if it repeats, download the ZIP from the release page manually. |
 
 Never commit `config.toml`; it is gitignored for that reason. The GUI stores the
 Steam password in Windows Credential Manager. If the credential store is
 unavailable it falls back to plain text in `config.toml`, so treat that file as
-a secret either way. The GUI feeds the password to the downloader over stdin,
-not as a command-line argument, so it does not appear in the process list, and
-it never writes passwords to the activity log.
+a secret either way. Both frontends feed a saved password to the downloader over
+stdin, not as a command-line argument, so it does not appear in the process
+list, and neither writes passwords to the activity log.
 
 ## Project layout
 
 ```text
 .
 ├─ Cargo.toml                 # Workspace + shared library package
+├─ build.bat                  # Release build used for published packages
 ├─ config.toml                # Shared runtime configuration
+├─ .github/workflows/          # CI checks and tag-driven release packaging
 ├─ assets/
 │  ├─ logo.png                # Window and taskbar icon source
 │  └─ logo.ico                # Multi-size icon embedded in the exes
@@ -245,9 +283,12 @@ it never writes passwords to the activity log.
 │  └─ src/
 │     ├─ main.rs              # eframe entry point; also hosts --workshop-browser
 │     ├─ browser.rs           # Embedded WebView2 Workshop browser (child process)
+│     ├─ workshop_browser.rs  # Browser child process handle and ID intake
 │     ├─ installed.rs         # myprojects scan and preview thumbnails
 │     ├─ app.rs               # App state, queue orchestration, persistence
 │     ├─ bridge.rs            # Download worker thread, events, cancellation
+│     ├─ updater.rs           # Startup update check, download, self-replace
+│     ├─ shortcut.rs          # First-run Desktop and Start menu shortcuts
 │     ├─ single_instance.rs   # One GUI instance; second launch focuses it
 │     ├─ model.rs             # Queue/history/settings/theme model
 │     ├─ errors.rs            # Friendly error mapping
@@ -265,12 +306,17 @@ cargo test --workspace
 cargo build --release --workspace
 ```
 
-GitHub Actions runs the same four commands on every push and pull request.
-Pushing a `v*` tag builds a release zip with the single GUI executable,
-`DepotDownloaderMod/` and the license files. The Workshop browser is embedded in
-the executable, and the bundled downloader sits next to it where first-run
-configuration finds it automatically. You can also point `depot_downloader_path`
-at an existing copy.
+GitHub Actions runs the first three checks and the release build on every push
+to `main` and every pull request. Pushing a `v*` tag runs them again before
+packaging and fails when any manifest version differs from the tag. The release
+workflow also checks the DepotDownloaderMod archive against a pinned SHA256
+before bundling it.
+
+A release zip contains the single GUI executable, `DepotDownloaderMod/`, the
+docs, and the license files. The Workshop browser is embedded in the executable,
+and the bundled downloader sits next to it where first-run configuration finds
+it automatically. You can also point `depot_downloader_path` at an existing
+copy.
 
 ## Credits
 
