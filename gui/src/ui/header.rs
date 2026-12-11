@@ -4,6 +4,7 @@ use std::path::Path;
 
 use egui::{Align, Layout, RichText, Ui};
 
+use crate::i18n;
 use crate::model::ThemeMode;
 use crate::theme::Palette;
 use crate::ui::widgets;
@@ -43,15 +44,15 @@ pub fn show(ui: &mut Ui, state: HeaderState<'_>, palette: &Palette) -> Option<He
         );
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button("Settings").clicked() {
+            if ui.button(i18n::t("header.settings")).clicked() {
                 action = Some(HeaderAction::OpenSettings);
             }
 
             if ui
                 .button(if state.log_visible {
-                    "Hide activity"
+                    i18n::t("header.hide_activity")
                 } else {
-                    "Show activity"
+                    i18n::t("header.show_activity")
                 })
                 .clicked()
             {
@@ -61,7 +62,7 @@ pub fn show(ui: &mut Ui, state: HeaderState<'_>, palette: &Palette) -> Option<He
             let open_projects = ui
                 .add_enabled(
                     state.myprojects.is_some(),
-                    egui::Button::new("Open myprojects"),
+                    egui::Button::new(i18n::t("header.open_projects")),
                 )
                 .on_hover_text(match state.myprojects {
                     Some(path) => path.display().to_string(),
@@ -72,13 +73,17 @@ pub fn show(ui: &mut Ui, state: HeaderState<'_>, palette: &Palette) -> Option<He
             }
 
             let target_theme = state.theme.toggled();
+            let theme_label = match target_theme {
+                ThemeMode::Dark => i18n::t("header.theme_dark"),
+                ThemeMode::Light => i18n::t("header.theme_light"),
+            };
             let hover = if state.theme_follows_system {
                 "Following the Windows app theme. Click to use a fixed mode, or choose System in Settings."
             } else {
                 "Switch between the dark and light palette"
             };
             if ui
-                .button(format!("{} mode", target_theme.label()))
+                .button(theme_label)
                 .on_hover_text(hover)
                 .clicked()
             {
@@ -86,7 +91,8 @@ pub fn show(ui: &mut Ui, state: HeaderState<'_>, palette: &Palette) -> Option<He
             }
 
             if state.active_jobs > 0 {
-                widgets::badge(ui, &format!("{} active", state.active_jobs), palette.accent);
+                let text = i18n::t("header.active").replace("{}", &state.active_jobs.to_string());
+                widgets::badge(ui, &text, palette.accent);
             }
         });
     });

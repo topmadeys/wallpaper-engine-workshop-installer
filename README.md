@@ -95,30 +95,60 @@ a quick Light/Dark toggle.
 
 1. Make sure **Settings** points at `DepotDownloaderMod.exe` and Wallpaper
    Engine's `myprojects` folder. Use **Select exe...** and **Select folder...**
-   to pick each path with the Windows dialog instead of typing it.
+   to pick each path with the Windows dialog instead of typing it. **Reveal**
+   shows the current target in Explorer.
 2. Paste a Workshop link or numeric ID, or drag a link, URL shortcut, or text
    file anywhere onto the window. Multiple links/IDs can be pasted at once (up
-   to 50).
-3. Watch each queued card for title, ID, progress, and status. Cards support
-   cancel, retry, reinstall, and **Open folder** once an install target exists.
-4. Use the collapsible **Activity** panel for color-coded logs, copy/clear, and
-   auto-scroll.
-5. **History** records successful and failed installs. Search by title, ID, or
-   error text, filter by status, retry, or open the installed folder. Search
-   covers the whole history; the list renders the newest 100 matches at a time
-   so a long history keeps scrolling smoothly.
+   to 50). Pressing **Ctrl+V** anywhere in the window also queues a Workshop
+   link from the clipboard.
+3. Watch each queued card for title, ID, progress, download rate, ETA, and
+   status. Cards support cancel, retry, reinstall, and **Open folder** once an
+   install target exists. The queue toolbar pauses or resumes the worker,
+   retries every failed item, and clears finished entries.
+4. Use the collapsible **Activity** panel for color-coded logs. Filter by
+   level, copy the visible log, save it to a file, or toggle auto-scroll.
+5. **History** records successful and failed installs with thumbnails and day
+   headers. Search by title, ID, or error text, filter by status, retry, or open
+   the installed folder. Search covers the whole history; the list renders the
+   newest 100 matches at a time so a long history keeps scrolling smoothly.
 6. **Installed** scans `myprojects` and shows every wallpaper as a rounded tile
-   with its preview and title. Open the folder, open the Workshop page, refresh
-   the list, or delete a wallpaper after a confirmation dialog. The scan runs in
-   the background and thumbnails decode a few per frame, so a large library
-   opens without freezing the window. The grid fits its column count to the
-   window width, so every card stays visible and clickable at the minimum size.
+   with its preview, title, and folder size. Search by title or ID, sort by
+   newest, name, or size, open the folder, open the Workshop page, refresh the
+   list, or move a wallpaper to the Recycle Bin after a confirmation dialog.
+   The scan runs in the background and thumbnails decode a few per frame, so a
+   large library opens without freezing the window. The grid fits its column
+   count to the window width, so every card stays visible and clickable at the
+   minimum size.
+
+The window title and the Windows taskbar button show download progress while the
+queue is active, turn red after a failure, and return to normal when it empties.
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+O` | Open the Workshop browser. |
+| `Ctrl+L` | Focus the Workshop link input. |
+| `Ctrl+F` | Go to History. |
+| `Ctrl+,` or `Ctrl+S` | Go to Settings. A second press saves. |
+| `Ctrl+V` | Queue a Workshop link from the clipboard (when no text field has focus). |
+| `Esc` | Close the top dialog: Steam Guard, delete confirmation, update, close prompt. |
 
 **Browse** opens the Wallpaper Engine Workshop in an embedded WebView2 window
-inside the app. Workshop items you open there are collected in the Browse tab so
-you can add them to the queue, and Steam's cookie banner is rejected
+inside the app. Workshop items you open there are collected in the Browse tab
+with their title and preview, each with a checkbox so you can queue one,
+**Install selected**, or **Install all**. Steam's cookie banner is rejected
 automatically in every locale, including builds that draw it outside a standard
 dialog.
+
+On startup the app probes the downloader executable, the .NET 9 runtime,
+WebView2, and the `myprojects` folder. A strip under the header only appears
+when something is missing, with a one-click link to the relevant download or to
+Settings.
+
+Settings also switches the interface language between **English** and
+**German**. The switch applies immediately and is remembered; backend and
+downloader messages stay in English.
 
 Settings edits the same `config.toml` as the CLI. Paths must exist before saving;
 saving validates both paths, including a write test on the `myprojects` folder.

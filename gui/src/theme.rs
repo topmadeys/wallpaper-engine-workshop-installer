@@ -215,3 +215,8 @@ pub fn log_color(level: LogLevel, palette: &Palette) -> Color32 {
         LogLevel::Error => palette.error,
     }
 }
+
+/// Two-pixel accent outline used wherever keyboard focus must stay visible.
+pub fn focus_stroke(palette: &Palette) -> Stroke {
+    Stroke::new(2.0_f32, palette.accent)
+}

@@ -4,6 +4,7 @@ use egui::{
     Align, Align2, Area, Color32, Frame, Id, Label, Layout, Margin, Order, RichText, Stroke,
 };
 
+use crate::i18n;
 use crate::model::{Toast, ToastAction, ToastKind};
 use crate::theme::Palette;
 
@@ -46,7 +47,7 @@ pub fn show(context: &egui::Context, toasts: &[Toast], palette: &Palette) -> Vec
                                         .color(color),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("Dismiss").clicked() {
+                                    if ui.small_button(i18n::t("common.dismiss")).clicked() {
                                         responses.push(ToastResponse::Dismiss(toast.id));
                                     }
                                 });
@@ -96,8 +97,8 @@ fn toast_opacity(toast: &Toast) -> f32 {
 
 fn action_label(action: &ToastAction) -> &'static str {
     match action {
-        ToastAction::OpenFolder(_) => "Open folder",
-        ToastAction::Retry(_) => "Retry",
-        ToastAction::OpenSettings => "Open settings",
+        ToastAction::OpenFolder(_) => i18n::t("common.open_folder"),
+        ToastAction::Retry(_) => i18n::t("common.retry"),
+        ToastAction::OpenSettings => i18n::t("common.open_settings"),
     }
 }

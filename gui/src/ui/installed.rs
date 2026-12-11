@@ -1,15 +1,45 @@
-//! Installed tab - grid of wallpapers already present in myprojects.
+//! Installed tab - searchable, sortable grid of wallpapers in myprojects.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use egui::{
-    Align, Button, CornerRadius, Frame, Label, Layout, Margin, RichText, Sense, Stroke, Ui, Vec2,
+    Align, Button, ComboBox, CornerRadius, Frame, Label, Layout, Margin, RichText, Sense, Stroke,
+    TextEdit, Ui, Vec2,
 };
 
+use crate::i18n;
 use crate::installed::{self, InstalledItem};
+use crate::model::format_size;
 use crate::theme::Palette;
 use crate::ui::widgets;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstalledSort {
+    Newest,
+    Name,
+    Size,
+}
+
+impl InstalledSort {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Newest => i18n::t("common.newest"),
+            Self::Name => i18n::t("common.name"),
+            Self::Size => i18n::t("common.size"),
+        }
+    }
+
+    fn apply(self, items: &mut [InstalledItem]) {
+        match self {
+            Self::Newest => items.sort_by(|left, right| right.modified.cmp(&left.modified)),
+            Self::Name => {
+                items.sort_by_key(|item| item.title.to_lowercase());
+            }
+            Self::Size => items.sort_by(|left, right| right.size_bytes.cmp(&left.size_bytes)),
+        }
+    }
+}
 
 pub enum InstalledAction {
     OpenFolder(PathBuf),
@@ -24,6 +54,8 @@ pub struct InstalledView<'a> {
     pub previews: &'a mut HashMap<PathBuf, Option<egui::TextureHandle>>,
     pub error: Option<&'a str>,
     pub root: Option<&'a Path>,
+    pub search: &'a mut String,
+    pub sort: &'a mut InstalledSort,
 }
 
 pub fn show(ui: &mut Ui, view: InstalledView<'_>, palette: &Palette) -> Option<InstalledAction> {
@@ -31,7 +63,7 @@ pub fn show(ui: &mut Ui, view: InstalledView<'_>, palette: &Palette) -> Option<I
 
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new("Installed wallpapers")
+            RichText::new(i18n::t("installed.title"))
                 .size(15.0)
                 .strong()
                 .color(palette.text),
@@ -39,10 +71,10 @@ pub fn show(ui: &mut Ui, view: InstalledView<'_>, palette: &Palette) -> Option<I
         widgets::badge(ui, &view.items.len().to_string(), palette.accent);
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button("Refresh").clicked() {
+            if ui.button(i18n::t("installed.refresh")).clicked() {
                 action = Some(InstalledAction::Refresh);
             }
-            if view.root.is_some() && ui.button("Open myprojects").clicked() {
+            if view.root.is_some() && ui.button(i18n::t("installed.open_root")).clicked() {
                 action = Some(InstalledAction::OpenRoot);
             }
         });
@@ -55,7 +87,29 @@ pub fn show(ui: &mut Ui, view: InstalledView<'_>, palette: &Palette) -> Option<I
                 .color(palette.muted),
         );
     }
+
     ui.add_space(6.0);
+
+    if !view.items.is_empty() {
+        ui.horizontal(|ui| {
+            ui.add(
+                TextEdit::singleline(view.search)
+                    .hint_text(i18n::t("installed.search_hint"))
+                    .desired_width(240.0),
+            );
+            ComboBox::from_id_salt("installed_sort")
+                .selected_text(view.sort.label())
+                .show_ui(ui, |ui| {
+                    for option in [
+                        InstalledSort::Newest,
+                        InstalledSort::Name,
+                        InstalledSort::Size,
+                    ] {
+                        ui.selectable_value(view.sort, option, option.label());
+                    }
+                });
+        });
+    }
 
     if let Some(error) = view.error {
         widgets::callout(
@@ -73,12 +127,41 @@ pub fn show(ui: &mut Ui, view: InstalledView<'_>, palette: &Palette) -> Option<I
             widgets::empty_state(
                 ui,
                 palette,
-                "Nothing installed yet",
-                "Download a wallpaper from Queue or Browse. Installed folders appear here.",
+                i18n::t("installed.empty_title"),
+                i18n::t("installed.empty_body"),
             );
         }
         return action;
     }
+
+    let query = view.search.trim().to_lowercase();
+    let mut visible: Vec<InstalledItem> = view
+        .items
+        .iter()
+        .filter(|item| {
+            query.is_empty()
+                || item.title.to_lowercase().contains(&query)
+                || item
+                    .workshop_id
+                    .as_deref()
+                    .is_some_and(|id| id.contains(&query))
+        })
+        .cloned()
+        .collect();
+
+    if visible.is_empty() {
+        ui.add_space(16.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new(i18n::t("installed.no_match"))
+                    .size(13.0)
+                    .color(palette.muted),
+            );
+        });
+        return action;
+    }
+
+    view.sort.apply(&mut visible);
 
     // Decode only a few new previews per frame. A large library then opens
     // quickly instead of freezing while every image is loaded at once.
@@ -100,13 +183,13 @@ pub fn show(ui: &mut Ui, view: InstalledView<'_>, palette: &Palette) -> Option<I
             const MIN_CARD: f32 = 148.0;
 
             let available = (ui.available_width() - 14.0).max(MIN_CARD);
-            let columns = (((available + GAP) / (MIN_CARD + GAP)).floor() as usize)
-                .clamp(1, view.items.len());
+            let columns =
+                (((available + GAP) / (MIN_CARD + GAP)).floor() as usize).clamp(1, visible.len());
             let image_width = ((available - GAP * (columns - 1) as f32) / columns as f32
                 - CARD_PADDING)
                 .clamp(MIN_IMAGE, MAX_IMAGE);
 
-            for row in view.items.chunks(columns) {
+            for row in visible.chunks(columns) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = GAP;
                     for item in row {
@@ -182,10 +265,14 @@ fn tile(
                     .wrap(),
                 );
 
-                let subtitle = match &item.workshop_id {
+                let mut subtitle = match &item.workshop_id {
                     Some(id) => format!("#{id}"),
                     None => "Local project".to_string(),
                 };
+                if item.size_bytes > 0 {
+                    subtitle.push_str(" · ");
+                    subtitle.push_str(&format_size(item.size_bytes));
+                }
                 ui.label(RichText::new(subtitle).size(11.0).color(palette.muted));
                 ui.add_space(5.0);
 
@@ -193,17 +280,18 @@ fn tile(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
 
-                    if small_button(ui, "Open", palette).clicked() {
+                    if small_button(ui, i18n::t("installed.open"), false, palette).clicked() {
                         action = Some(InstalledAction::OpenFolder(item.path.clone()));
                     }
 
                     if let Some(id) = &item.workshop_id {
-                        if small_button(ui, "Page", palette).clicked() {
+                        if small_button(ui, i18n::t("installed.workshop"), false, palette).clicked()
+                        {
                             action = Some(InstalledAction::OpenWorkshop(id.clone()));
                         }
                     }
 
-                    if small_button(ui, "Delete", palette).clicked() {
+                    if small_button(ui, i18n::t("installed.delete"), true, palette).clicked() {
                         // The app asks for confirmation before removing anything.
                         action = Some(InstalledAction::Delete(item.path.clone()));
                     }
@@ -214,12 +302,8 @@ fn tile(
     action
 }
 
-fn small_button(ui: &mut Ui, text: &str, palette: &Palette) -> egui::Response {
-    let color = if text == "Delete" {
-        palette.error
-    } else {
-        palette.text
-    };
+fn small_button(ui: &mut Ui, text: &str, danger: bool, palette: &Palette) -> egui::Response {
+    let color = if danger { palette.error } else { palette.text };
     let response = ui.add(
         Button::new(RichText::new(text).size(11.0).color(color))
             .fill(palette.input)

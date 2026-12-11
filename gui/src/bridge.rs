@@ -8,14 +8,17 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+use std::time::{Duration, Instant};
 use wallpaper_workshop_installer::config::AppConfig;
 use wallpaper_workshop_installer::downloader::{
     parse_progress_percent, Credentials, DownloadObserver, DownloadOptions, Downloader,
     OutputSource,
 };
 use wallpaper_workshop_installer::{installer, local_steam, workshop as workshop_backend};
+
+use regex::Regex;
 
 use crate::errors::{classify_log_line, friendly_anyhow, is_cancelled_error};
 use crate::model::{FailureKind, FriendlyError, LogLevel, QueueStatus};
@@ -50,6 +53,11 @@ pub enum BridgeEvent {
         job_id: u64,
         percent: f32,
     },
+    /// Smoothed bytes per second, parsed from the downloader's own counters.
+    Transfer {
+        job_id: u64,
+        bytes_per_second: f64,
+    },
     Log {
         level: LogLevel,
         source: String,
@@ -75,14 +83,20 @@ pub struct Bridge {
 impl Bridge {
     /// `config` is shared with the app so a job starts with the latest saved
     /// settings, even when it was queued before the user edited them.
-    pub fn new(context: egui::Context, config: Arc<Mutex<Option<AppConfig>>>) -> Self {
+    ///
+    /// `pause` is checked between jobs: a running download always finishes.
+    pub fn new(
+        context: egui::Context,
+        config: Arc<Mutex<Option<AppConfig>>>,
+        pause: Arc<AtomicBool>,
+    ) -> Self {
         let (request_sender, request_receiver) = channel();
         let (event_sender, event_receiver) = channel();
 
         // One dedicated thread runs jobs in order; std channels are unbounded.
         let spawn_result = thread::Builder::new()
             .name("wallpaper-installer-worker".to_string())
-            .spawn(move || worker_loop(request_receiver, event_sender, context, config));
+            .spawn(move || worker_loop(request_receiver, event_sender, context, config, pause));
 
         match spawn_result {
             Ok(worker) => Self {
@@ -143,9 +157,14 @@ fn worker_loop(
     events: Sender<BridgeEvent>,
     context: egui::Context,
     config: Arc<Mutex<Option<AppConfig>>>,
+    pause: Arc<AtomicBool>,
 ) {
     while let Ok(job) = requests.recv() {
         let job_id = job.job_id;
+
+        while pause.load(Ordering::Relaxed) && !job.cancel.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(100));
+        }
 
         if job.cancel.load(Ordering::Relaxed) {
             emit(
@@ -506,6 +525,7 @@ struct EventObserver {
     events: Sender<BridgeEvent>,
     context: egui::Context,
     last_progress_bucket: AtomicU32,
+    last_bytes: Mutex<Option<(Instant, u64)>>,
 }
 
 impl EventObserver {
@@ -515,12 +535,50 @@ impl EventObserver {
             events,
             context,
             last_progress_bucket: AtomicU32::new(u32::MAX),
+            last_bytes: Mutex::new(None),
+        }
+    }
+
+    /// Turns the downloader's byte counter into a smoothed rate. Only positive
+    /// deltas over at least 400 ms are used, which ignores rewrites of the same
+    /// progress line.
+    fn observe_transfer(&self, line: &str) {
+        let Some(bytes) = parse_transfer_bytes(line) else {
+            return;
+        };
+
+        let now = Instant::now();
+        let mut last = self
+            .last_bytes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        match *last {
+            None => *last = Some((now, bytes)),
+            Some((at, previous)) => {
+                let elapsed = now.duration_since(at).as_secs_f64();
+                if elapsed < 0.4 {
+                    return;
+                }
+                let delta = bytes.saturating_sub(previous);
+                *last = Some((now, bytes));
+                if delta == 0 {
+                    return;
+                }
+                let _ = self.events.send(BridgeEvent::Transfer {
+                    job_id: self.job_id,
+                    bytes_per_second: delta as f64 / elapsed,
+                });
+                self.context.request_repaint();
+            }
         }
     }
 }
 
 impl DownloadObserver for EventObserver {
     fn on_output(&self, line: &str, source: OutputSource) {
+        self.observe_transfer(line);
+
         let source_name = match source {
             OutputSource::Stdout => "Downloader",
             OutputSource::Stderr => "Downloader stderr",
@@ -559,5 +617,65 @@ impl DownloadObserver for EventObserver {
             job_id: self.job_id,
         });
         self.context.request_repaint();
+    }
+}
+
+/// Reads a `transferred / total` pair with optional units. DepotDownloaderMod
+/// has used both `12.3 MB / 500 MB` and plain byte counts across versions, so
+/// the unit is optional on the left side and inherited from the right.
+fn parse_transfer_bytes(line: &str) -> Option<u64> {
+    static PAIR: OnceLock<Regex> = OnceLock::new();
+    let pair = PAIR.get_or_init(|| {
+        Regex::new(
+            r"(?i)(\d+(?:\.\d+)?)\s*(bytes?|[kmgt]i?b)?\s*/\s*(\d+(?:\.\d+)?)\s*(bytes?|[kmgt]i?b)\b",
+        )
+        .expect("the built-in transfer regex is valid")
+    });
+
+    let captures = pair.captures(line)?;
+    let value = captures.get(1)?.as_str().parse::<f64>().ok()?;
+    let unit = captures.get(2).or_else(|| captures.get(4))?.as_str();
+    let multiplier = unit_multiplier(unit)?;
+    let bytes = value * multiplier;
+    if !bytes.is_finite() || bytes < 0.0 {
+        return None;
+    }
+    Some(bytes.round() as u64)
+}
+
+fn unit_multiplier(unit: &str) -> Option<f64> {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    match unit.to_ascii_lowercase().as_str() {
+        "b" | "byte" | "bytes" => Some(1.0),
+        "kb" | "kib" => Some(KB),
+        "mb" | "mib" => Some(MB),
+        "gb" | "gib" => Some(GB),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_transferred_bytes_from_common_lines() {
+        assert_eq!(parse_transfer_bytes("12.5 MB / 500 MB"), Some(13_107_200));
+        assert_eq!(
+            parse_transfer_bytes("1234567 / 7654321 bytes"),
+            Some(1_234_567)
+        );
+        assert_eq!(
+            parse_transfer_bytes("Progress: 42.00% 1.5 GiB / 3 GiB"),
+            Some(1_610_612_736)
+        );
+    }
+
+    #[test]
+    fn ignores_percent_only_lines() {
+        assert_eq!(parse_transfer_bytes("Downloading 42.00%"), None);
+        assert_eq!(parse_transfer_bytes("Steam Guard code required"), None);
     }
 }

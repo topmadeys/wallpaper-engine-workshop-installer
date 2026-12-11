@@ -1,10 +1,16 @@
-//! Searchable install history.
+//! Searchable install history with thumbnails and day headers.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use egui::{Align, Button, ComboBox, Id, Layout, RichText, TextEdit, Ui};
 
-use crate::model::{relative_time, single_line, truncate_chars, HistoryEntry, HistoryFilter};
+use crate::i18n;
+use crate::installed;
+use crate::model::{
+    day_label, now_unix_seconds, relative_time, single_line, truncate_chars, HistoryEntry,
+    HistoryFilter,
+};
 use crate::theme::Palette;
 use crate::ui::widgets;
 
@@ -12,6 +18,7 @@ pub struct HistoryView<'a> {
     pub entries: &'a [HistoryEntry],
     pub search: &'a mut String,
     pub filter: &'a mut HistoryFilter,
+    pub previews: &'a mut HashMap<PathBuf, Option<egui::TextureHandle>>,
 }
 
 pub enum HistoryAction {
@@ -26,7 +33,7 @@ pub fn show(ui: &mut Ui, view: HistoryView<'_>, palette: &Palette) -> Option<His
     let mut action = None;
 
     let total_count = view.entries.len();
-    let installed_count = view.entries.iter().filter(|e| e.installed).count();
+    let installed_count = view.entries.iter().filter(|entry| entry.installed).count();
     let failed_count = total_count.saturating_sub(installed_count);
 
     ui.horizontal(|ui| {
@@ -37,40 +44,53 @@ pub fn show(ui: &mut Ui, view: HistoryView<'_>, palette: &Palette) -> Option<His
             [width, 30.0],
             TextEdit::singleline(view.search)
                 .id(Id::new("history_search"))
-                .hint_text("Search by title, Workshop ID, or error"),
+                .hint_text(i18n::t("history.search_hint")),
         );
 
-        if has_search && ui.button("Clear").on_hover_text("Clear search").clicked() {
+        if has_search && ui.button(i18n::t("common.clear")).clicked() {
             view.search.clear();
         }
 
         ComboBox::from_id_salt("history_filter")
             .width(135.0)
             .selected_text(match *view.filter {
-                HistoryFilter::All => format!("All ({total_count})"),
-                HistoryFilter::Installed => format!("Installed ({installed_count})"),
-                HistoryFilter::Failed => format!("Failed ({failed_count})"),
+                HistoryFilter::All => format!("{} ({total_count})", i18n::t("common.all")),
+                HistoryFilter::Installed => {
+                    format!(
+                        "{} ({installed_count})",
+                        i18n::t("history.filter.installed")
+                    )
+                }
+                HistoryFilter::Failed => {
+                    format!("{} ({failed_count})", i18n::t("history.filter.failed"))
+                }
             })
             .show_ui(ui, |ui| {
                 ui.selectable_value(
                     &mut *view.filter,
                     HistoryFilter::All,
-                    format!("All ({total_count})"),
+                    format!("{} ({total_count})", i18n::t("common.all")),
                 );
                 ui.selectable_value(
                     &mut *view.filter,
                     HistoryFilter::Installed,
-                    format!("Installed ({installed_count})"),
+                    format!(
+                        "{} ({installed_count})",
+                        i18n::t("history.filter.installed")
+                    ),
                 );
                 ui.selectable_value(
                     &mut *view.filter,
                     HistoryFilter::Failed,
-                    format!("Failed ({failed_count})"),
+                    format!("{} ({failed_count})", i18n::t("history.filter.failed")),
                 );
             });
 
         if ui
-            .add_enabled(!view.entries.is_empty(), Button::new("Clear history"))
+            .add_enabled(
+                !view.entries.is_empty(),
+                Button::new(i18n::t("history.clear")),
+            )
             .clicked()
         {
             action = Some(HistoryAction::Clear);
@@ -81,8 +101,8 @@ pub fn show(ui: &mut Ui, view: HistoryView<'_>, palette: &Palette) -> Option<His
         widgets::empty_state(
             ui,
             palette,
-            "No downloads yet",
-            "Installed and failed wallpapers will be recorded here.",
+            i18n::t("history.empty_title"),
+            i18n::t("history.empty_body"),
         );
         return action;
     }
@@ -123,13 +143,11 @@ pub fn show(ui: &mut Ui, view: HistoryView<'_>, palette: &Palette) -> Option<His
     let filtered: Vec<&HistoryEntry> = filtered.into_iter().take(MAX_RENDERED).collect();
 
     let count_text = if total_filtered > MAX_RENDERED {
-        format!("Showing latest {MAX_RENDERED} of {total_filtered} results")
+        i18n::t("history.showing_last")
+            .replacen("{}", &MAX_RENDERED.to_string(), 1)
+            .replacen("{}", &total_filtered.to_string(), 1)
     } else {
-        format!(
-            "{} result{}",
-            total_filtered,
-            if total_filtered == 1 { "" } else { "s" }
-        )
+        i18n::t("history.count").replace("{}", &total_filtered.to_string())
     };
     ui.label(RichText::new(count_text).size(11.5).color(palette.muted));
 
@@ -137,17 +155,51 @@ pub fn show(ui: &mut Ui, view: HistoryView<'_>, palette: &Palette) -> Option<His
         widgets::empty_state(
             ui,
             palette,
-            "No matching downloads",
-            "Try a different search or filter.",
+            i18n::t("history.no_match_title"),
+            i18n::t("history.no_match_body"),
         );
         return action;
     }
 
+    let now = now_unix_seconds();
+    let mut current_day = String::new();
+    let mut preview_budget = 3_usize;
+
     for entry in filtered {
+        let day = day_label(entry.finished_at, now);
+        if day != current_day {
+            current_day = day.clone();
+            ui.add_space(6.0);
+            ui.label(RichText::new(day).size(12.0).strong().color(palette.muted));
+        }
+
         widgets::card_frame(palette).show(ui, |ui| {
             ui.set_width(ui.available_width());
 
             ui.horizontal(|ui| {
+                if entry.installed {
+                    if let Some(target) = &entry.target {
+                        if !view.previews.contains_key(target) && preview_budget > 0 {
+                            preview_budget -= 1;
+                            let loaded = installed::preview_for_folder(target).as_deref().and_then(
+                                |preview| installed::load_preview_texture(ui.ctx(), preview),
+                            );
+                            view.previews.insert(target.clone(), loaded);
+                        }
+
+                        if let Some(texture) =
+                            view.previews.get(target).and_then(|entry| entry.as_ref())
+                        {
+                            ui.add(
+                                egui::Image::new(texture)
+                                    .fit_to_exact_size(egui::Vec2::splat(52.0))
+                                    .corner_radius(8),
+                            );
+                            ui.add_space(4.0);
+                        }
+                    }
+                }
+
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
                         let title = if entry.title.trim().is_empty() {
@@ -157,9 +209,13 @@ pub fn show(ui: &mut Ui, view: HistoryView<'_>, palette: &Palette) -> Option<His
                         };
                         ui.label(RichText::new(title).size(14.5).strong().color(palette.text));
                         if entry.installed {
-                            widgets::badge(ui, "Installed", palette.success);
+                            widgets::badge(
+                                ui,
+                                i18n::t("history.filter.installed"),
+                                palette.success,
+                            );
                         } else {
-                            widgets::badge(ui, "Failed", palette.error);
+                            widgets::badge(ui, i18n::t("history.filter.failed"), palette.error);
                         }
                     });
 
@@ -188,15 +244,16 @@ pub fn show(ui: &mut Ui, view: HistoryView<'_>, palette: &Palette) -> Option<His
                 });
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Install again").clicked() {
+                    if ui.button(i18n::t("common.retry")).clicked() {
                         action = Some(HistoryAction::Retry(entry.workshop_id.clone()));
                     }
-                    if entry.target.is_some() && ui.button("Open folder").clicked() {
+                    if entry.target.is_some() && ui.button(i18n::t("common.open_folder")).clicked()
+                    {
                         if let Some(target) = &entry.target {
                             action = Some(HistoryAction::OpenFolder(target.clone()));
                         }
                     }
-                    if ui.button("View on Workshop").clicked() {
+                    if ui.button(i18n::t("queue.view_workshop")).clicked() {
                         action = Some(HistoryAction::OpenWorkshop(entry.workshop_id.clone()));
                     }
                 });
@@ -204,6 +261,7 @@ pub fn show(ui: &mut Ui, view: HistoryView<'_>, palette: &Palette) -> Option<His
 
             if !entry.installed {
                 if let Some(message) = &entry.message {
+                    ui.add_space(3.0);
                     ui.add(
                         egui::Label::new(
                             RichText::new(truncate_chars(&single_line(message), 220))

@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 use wallpaper_workshop_installer::installer;
 
@@ -12,6 +13,9 @@ pub struct InstalledItem {
     pub title: String,
     pub workshop_id: Option<String>,
     pub preview: Option<PathBuf>,
+    /// Folder content size, bounded walk. Zero when the folder cannot be read.
+    pub size_bytes: u64,
+    pub modified: Option<SystemTime>,
 }
 
 /// Lists installed wallpapers. Broken or unreadable project.json files still
@@ -67,16 +71,53 @@ pub fn scan(myprojects: &Path) -> Result<Vec<InstalledItem>, String> {
             .as_deref()
             .and_then(|preview| safe_preview_path(&path, preview));
 
+        let modified = fs::metadata(&path).and_then(|meta| meta.modified()).ok();
+        let size_bytes = directory_size(&path, 0, &mut 0);
+
         items.push(InstalledItem {
             path,
             title,
             workshop_id,
             preview,
+            size_bytes,
+            modified,
         });
     }
 
-    items.sort_by_key(|item| item.title.to_lowercase());
     Ok(items)
+}
+
+/// Sums file sizes below `directory`. The walk is bounded so one enormous or
+/// loop-linked folder cannot stall the scan; a cut-off size is still useful for
+/// sorting, just not exact.
+fn directory_size(directory: &Path, depth: u32, visited: &mut usize) -> u64 {
+    const MAX_DEPTH: u32 = 6;
+    const MAX_ENTRIES: usize = 20_000;
+
+    if depth > MAX_DEPTH || *visited >= MAX_ENTRIES {
+        return 0;
+    }
+
+    let Ok(entries) = fs::read_dir(directory) else {
+        return 0;
+    };
+
+    let mut total = 0_u64;
+    for entry in entries.flatten() {
+        *visited += 1;
+        if *visited >= MAX_ENTRIES {
+            break;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            total = total.saturating_add(directory_size(&entry.path(), depth + 1, visited));
+        } else if file_type.is_file() {
+            total = total.saturating_add(entry.metadata().map(|meta| meta.len()).unwrap_or(0));
+        }
+    }
+    total
 }
 
 fn workshop_id_from_folder(folder_name: &str) -> Option<String> {
@@ -97,6 +138,15 @@ fn safe_preview_path(project_directory: &Path, preview: &str) -> Option<PathBuf>
 
     let full = project_directory.join(relative);
     full.is_file().then_some(full)
+}
+
+/// Resolves the preview image for an installed folder without scanning the
+/// whole library. Used by history thumbnails.
+pub fn preview_for_folder(folder: &Path) -> Option<PathBuf> {
+    let info = installer::read_project_info(&folder.join("project.json")).ok()?;
+    info.preview
+        .as_deref()
+        .and_then(|preview| safe_preview_path(folder, preview))
 }
 
 /// Loads and center-crops a preview into a square texture.

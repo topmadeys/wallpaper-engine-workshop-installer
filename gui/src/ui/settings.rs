@@ -3,7 +3,9 @@
 use std::path::Path;
 
 use egui::{Button, Color32, Id, RichText, Stroke, TextEdit, Ui};
+use wallpaper_workshop_installer::config;
 
+use crate::i18n::{self, Language};
 use crate::model::{FriendlyError, SettingsDraft, TestState, ThemePreference};
 use crate::theme::Palette;
 use crate::ui::widgets;
@@ -15,6 +17,7 @@ pub struct SettingsView<'a> {
     pub test_state: &'a TestState,
     pub show_password: &'a mut bool,
     pub theme_preference: &'a mut ThemePreference,
+    pub language: &'a mut Language,
     pub config_error: Option<&'a FriendlyError>,
 }
 
@@ -26,6 +29,8 @@ pub enum SettingsAction {
     OpenConfig,
     PickDepot,
     PickProjects,
+    RevealDepot,
+    RevealProjects,
     ForgetPassword,
 }
 
@@ -41,17 +46,17 @@ pub fn show(ui: &mut Ui, view: SettingsView<'_>, palette: &Palette) -> Option<Se
         ui.add_space(8.0);
     }
 
+    let base = view.config_path.parent().unwrap_or_else(|| Path::new("."));
+
     widgets::card_frame(palette).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                widgets::section_heading(
-                    ui,
-                    "Installation paths",
-                    "These are the same values the command-line tool reads from config.toml.",
-                    palette,
-                );
-            });
+            widgets::section_heading(
+                ui,
+                i18n::t("settings.paths_title"),
+                i18n::t("settings.paths_subtitle"),
+                palette,
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if changed {
                     widgets::badge(ui, "Unsaved changes", palette.warning);
@@ -59,33 +64,29 @@ pub fn show(ui: &mut Ui, view: SettingsView<'_>, palette: &Palette) -> Option<Se
             });
         });
 
-        let base = view.config_path.parent().unwrap_or_else(|| Path::new("."));
-
         ui.add_space(8.0);
-        let depot_verified = if view.draft.depot_downloader_path.trim().is_empty() {
+        let depot_path = config::resolve_path(base, view.draft.depot_downloader_path.trim());
+        let depot_state = if view.draft.depot_downloader_path.trim().is_empty() {
             None
         } else {
-            let p = wallpaper_workshop_installer::config::resolve_path(
-                base,
-                &view.draft.depot_downloader_path,
-            );
-            Some(p.exists())
+            Some(depot_path.is_file())
         };
 
         ui.horizontal(|ui| {
             widgets::field_label(
                 ui,
-                "DepotDownloaderMod executable",
-                "Absolute path, or a path relative to the folder containing config.toml.",
+                i18n::t("settings.depot_label"),
+                i18n::t("settings.depot_hint"),
                 palette,
             );
-            if let Some(verified) = depot_verified {
+            if let Some(verified) = depot_state {
                 widgets::path_verification_badge(ui, verified, "Verified", "Not found", palette);
             }
         });
         ui.horizontal(|ui| {
             let button_width = 108.0;
-            let width = (ui.available_width() - button_width - 8.0).max(160.0);
+            let reveal_width = if depot_state == Some(true) { 72.0 } else { 0.0 };
+            let width = (ui.available_width() - button_width - reveal_width - 12.0).max(160.0);
             let _ = ui.add_sized(
                 [width, 30.0],
                 TextEdit::singleline(&mut view.draft.depot_downloader_path)
@@ -94,32 +95,49 @@ pub fn show(ui: &mut Ui, view: SettingsView<'_>, palette: &Palette) -> Option<Se
                     .desired_width(f32::INFINITY),
             );
             if ui
-                .add_sized([button_width, 30.0], egui::Button::new("Select exe..."))
+                .add_sized(
+                    [button_width, 30.0],
+                    egui::Button::new(i18n::t("common.select_exe")),
+                )
                 .clicked()
             {
                 action = Some(SettingsAction::PickDepot);
             }
+            if depot_state == Some(true)
+                && ui
+                    .add_sized(
+                        [reveal_width, 30.0],
+                        egui::Button::new(i18n::t("common.reveal")),
+                    )
+                    .clicked()
+            {
+                action = Some(SettingsAction::RevealDepot);
+            }
         });
+        if depot_state == Some(false) {
+            ui.label(
+                RichText::new(format!("`{}` was not found", depot_path.display()))
+                    .size(11.0)
+                    .color(palette.error),
+            );
+        }
 
         ui.add_space(10.0);
-        let projects_verified = if view.draft.myprojects_path.trim().is_empty() {
+        let projects_path = config::resolve_path(base, view.draft.myprojects_path.trim());
+        let projects_state = if view.draft.myprojects_path.trim().is_empty() {
             None
         } else {
-            let p = wallpaper_workshop_installer::config::resolve_path(
-                base,
-                &view.draft.myprojects_path,
-            );
-            Some(p.exists() && p.is_dir())
+            Some(projects_path.is_dir())
         };
 
         ui.horizontal(|ui| {
             widgets::field_label(
                 ui,
-                "Wallpaper Engine myprojects folder",
-                "Usually <SteamLibrary>/steamapps/common/wallpaper_engine/projects/myprojects.",
+                i18n::t("settings.projects_label"),
+                i18n::t("settings.projects_hint"),
                 palette,
             );
-            if let Some(verified) = projects_verified {
+            if let Some(verified) = projects_state {
                 widgets::path_verification_badge(
                     ui,
                     verified,
@@ -131,7 +149,12 @@ pub fn show(ui: &mut Ui, view: SettingsView<'_>, palette: &Palette) -> Option<Se
         });
         ui.horizontal(|ui| {
             let button_width = 124.0;
-            let width = (ui.available_width() - button_width - 8.0).max(160.0);
+            let reveal_width = if projects_state == Some(true) {
+                72.0
+            } else {
+                0.0
+            };
+            let width = (ui.available_width() - button_width - reveal_width - 12.0).max(160.0);
             let _ = ui.add_sized(
                 [width, 30.0],
                 TextEdit::singleline(&mut view.draft.myprojects_path)
@@ -142,12 +165,32 @@ pub fn show(ui: &mut Ui, view: SettingsView<'_>, palette: &Palette) -> Option<Se
                     .desired_width(f32::INFINITY),
             );
             if ui
-                .add_sized([button_width, 30.0], egui::Button::new("Select folder..."))
+                .add_sized(
+                    [button_width, 30.0],
+                    egui::Button::new(i18n::t("common.select_folder")),
+                )
                 .clicked()
             {
                 action = Some(SettingsAction::PickProjects);
             }
+            if projects_state == Some(true)
+                && ui
+                    .add_sized(
+                        [reveal_width, 30.0],
+                        egui::Button::new(i18n::t("common.reveal")),
+                    )
+                    .clicked()
+            {
+                action = Some(SettingsAction::RevealProjects);
+            }
         });
+        if projects_state == Some(false) {
+            ui.label(
+                RichText::new(format!("`{}` was not found", projects_path.display()))
+                    .size(11.0)
+                    .color(palette.error),
+            );
+        }
     });
 
     ui.add_space(10.0);
@@ -156,8 +199,8 @@ pub fn show(ui: &mut Ui, view: SettingsView<'_>, palette: &Palette) -> Option<Se
         ui.set_width(ui.available_width());
         widgets::section_heading(
             ui,
-            "Appearance",
-            "Changes apply immediately and are remembered between launches.",
+            i18n::t("settings.appearance_title"),
+            i18n::t("settings.appearance_subtitle"),
             palette,
         );
         ui.add_space(6.0);
@@ -169,9 +212,23 @@ pub fn show(ui: &mut Ui, view: SettingsView<'_>, palette: &Palette) -> Option<Se
             ] {
                 ui.selectable_value(view.theme_preference, option, option.label());
             }
+            ui.separator();
+            for option in [Language::English, Language::German] {
+                if ui
+                    .selectable_value(view.language, option, option.label())
+                    .changed()
+                {
+                    i18n::set_language(option);
+                }
+            }
         });
         ui.label(
-            RichText::new("System follows the Windows app theme.")
+            RichText::new(i18n::t("settings.system_hint"))
+                .size(11.5)
+                .color(palette.muted),
+        );
+        ui.label(
+            RichText::new(i18n::t("settings.language_hint"))
                 .size(11.5)
                 .color(palette.muted),
         );
@@ -183,16 +240,16 @@ pub fn show(ui: &mut Ui, view: SettingsView<'_>, palette: &Palette) -> Option<Se
         ui.set_width(ui.available_width());
         widgets::section_heading(
             ui,
-            "Steam account",
-            "Optional. Wallpaper Engine is a paid app, so an account that owns it is normally required.",
+            i18n::t("settings.steam_title"),
+            i18n::t("settings.steam_subtitle"),
             palette,
         );
 
         ui.add_space(8.0);
         widgets::field_label(
             ui,
-            "Username",
-            "Leave empty for an anonymous session.",
+            i18n::t("settings.username_label"),
+            i18n::t("settings.username_hint"),
             palette,
         );
         let _ = ui.add(
@@ -205,8 +262,8 @@ pub fn show(ui: &mut Ui, view: SettingsView<'_>, palette: &Palette) -> Option<Se
         ui.add_space(6.0);
         widgets::field_label(
             ui,
-            "Password",
-            "Saved in Windows Credential Manager. Leave empty to keep the stored password.",
+            i18n::t("settings.password_label"),
+            i18n::t("settings.password_hint"),
             palette,
         );
         ui.horizontal(|ui| {
@@ -219,15 +276,17 @@ pub fn show(ui: &mut Ui, view: SettingsView<'_>, palette: &Palette) -> Option<Se
                     .hint_text("Leave empty to keep it unset")
                     .desired_width(f32::INFINITY),
             );
-            if ui
-                .button(if *view.show_password { "Hide" } else { "Show" })
-                .clicked()
-            {
+            let show_label = if *view.show_password {
+                i18n::t("common.hide")
+            } else {
+                i18n::t("common.show")
+            };
+            if ui.button(show_label).clicked() {
                 *view.show_password = !*view.show_password;
             }
             if !view.draft.username.trim().is_empty()
                 && ui
-                    .button("Forget saved")
+                    .button(i18n::t("settings.forget"))
                     .on_hover_text("Remove the password stored in Windows Credential Manager")
                     .clicked()
             {
@@ -235,26 +294,18 @@ pub fn show(ui: &mut Ui, view: SettingsView<'_>, palette: &Palette) -> Option<Se
             }
         });
 
-        if view.draft.username.trim().is_empty()
-            && !view.draft.password.is_empty()
-        {
+        if view.draft.username.trim().is_empty() && !view.draft.password.is_empty() {
             ui.label(
-                RichText::new(
-                    "A password without a username is rejected. Add a username or clear the password.",
-                )
-                .size(11.5)
-                .color(palette.error),
+                RichText::new(i18n::t("settings.password_without_user"))
+                    .size(11.5)
+                    .color(palette.error),
             );
         }
 
         ui.label(
-            RichText::new(
-                "If Steam asks for a code, the GUI opens a Steam Guard dialog during the \
-                 download. Set both a username and password; without a password it cannot \
-                 answer the login prompt.",
-            )
-            .size(11.5)
-            .color(palette.muted),
+            RichText::new(i18n::t("settings.guard_hint"))
+                .size(11.5)
+                .color(palette.muted),
         );
     });
 
@@ -264,8 +315,8 @@ pub fn show(ui: &mut Ui, view: SettingsView<'_>, palette: &Palette) -> Option<Se
         ui.set_width(ui.available_width());
         widgets::section_heading(
             ui,
-            "Apply changes",
-            "Saving validates both paths before writing the shared config file.",
+            i18n::t("settings.apply_title"),
+            i18n::t("settings.apply_subtitle"),
             palette,
         );
         ui.add_space(6.0);
@@ -273,21 +324,23 @@ pub fn show(ui: &mut Ui, view: SettingsView<'_>, palette: &Palette) -> Option<Se
         ui.horizontal_wrapped(|ui| {
             let can_save = !view.draft.depot_downloader_path.trim().is_empty()
                 && !view.draft.myprojects_path.trim().is_empty();
-            let save = ui.add_enabled(
-                can_save,
-                Button::new(
-                    RichText::new("Save settings")
-                        .strong()
-                        .color(Color32::WHITE),
+            let mut save_label = i18n::t("settings.save").to_string();
+            if changed {
+                save_label.push_str(" *");
+            }
+            let save = ui
+                .add_enabled(
+                    can_save,
+                    Button::new(RichText::new(save_label).strong().color(Color32::WHITE))
+                        .fill(palette.accent)
+                        .stroke(Stroke::NONE),
                 )
-                .fill(palette.accent)
-                .stroke(Stroke::NONE),
-            );
+                .on_hover_text("Ctrl+S");
             if save.clicked() {
                 action = Some(SettingsAction::Save);
             }
 
-            if ui.button("Test configuration").clicked() {
+            if ui.button(i18n::t("settings.test")).clicked() {
                 action = Some(SettingsAction::Test);
             }
 
@@ -338,8 +391,8 @@ pub fn show(ui: &mut Ui, view: SettingsView<'_>, palette: &Palette) -> Option<Se
         ui.set_width(ui.available_width());
         widgets::section_heading(
             ui,
-            "Shared configuration file",
-            "The GUI and CLI use this exact file, so changes stay in sync.",
+            i18n::t("settings.config_title"),
+            i18n::t("settings.config_subtitle"),
             palette,
         );
         ui.add_space(6.0);
@@ -353,7 +406,7 @@ pub fn show(ui: &mut Ui, view: SettingsView<'_>, palette: &Palette) -> Option<Se
             .selectable(true)
             .wrap(),
         );
-        if ui.button("Open config.toml").clicked() {
+        if ui.button(i18n::t("settings.open_config")).clicked() {
             action = Some(SettingsAction::OpenConfig);
         }
     });

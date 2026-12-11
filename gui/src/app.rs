@@ -1,6 +1,6 @@
 //! Main GUI application: state, event handling, and layout.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -18,13 +18,16 @@ use wallpaper_workshop_installer::workshop;
 
 use crate::bridge::{Bridge, BridgeEvent, JobOutcome, JobRequest};
 use crate::errors::friendly_anyhow;
+use crate::health::{self, HealthFix, HealthReport};
+use crate::i18n::{self, Language};
 use crate::installed::{self, InstalledItem};
 use crate::model::{
     now_unix_seconds, single_line, truncate_chars, FailureKind, FriendlyError, HistoryEntry,
-    HistoryFilter, LogEntry, LogLevel, PersistedState, QueueItem, QueueStatus, SettingsDraft, Tab,
-    TestState, ThemeMode, ThemePreference, Toast, ToastAction, ToastKind,
+    HistoryFilter, LogEntry, LogFilter, LogLevel, PersistedState, QueueItem, QueueStatus,
+    SettingsDraft, Tab, TestState, ThemeMode, ThemePreference, Toast, ToastAction, ToastKind,
 };
 use crate::shortcut;
+use crate::taskbar::{ProgressState, TaskbarProgress};
 use crate::theme::{self, Palette};
 use crate::ui::{
     browse, drag_overlay, header, history, installed as installed_tab, logs, queue, settings,
@@ -32,6 +35,16 @@ use crate::ui::{
 };
 use crate::updater::{self, UpdateEvent, UpdateInfo, UpdateState};
 use crate::workshop_browser::{self, BrowserHandle};
+use crate::workshop_meta::{self, WorkshopMeta};
+
+/// A link captured from the Workshop browser, with lazily fetched metadata.
+struct CapturedItem {
+    id: String,
+    title: Option<String>,
+    texture: Option<egui::TextureHandle>,
+    loading: bool,
+    error: Option<String>,
+}
 
 /// A background myprojects scan: generation plus the receiver that carries
 /// the result back to the UI thread.
@@ -47,16 +60,27 @@ struct SteamGuardPrompt {
 pub struct App {
     bridge: Bridge,
     bridge_error: Option<String>,
+    pause_flag: Arc<AtomicBool>,
+    paused: bool,
     browser: Option<BrowserHandle>,
-    browser_pending_ids: Vec<String>,
+    captured: Vec<CapturedItem>,
+    captured_selected: HashSet<String>,
+    meta_sender: mpsc::Sender<(String, WorkshopMeta)>,
+    meta_events: mpsc::Receiver<(String, WorkshopMeta)>,
+    meta_requested: HashSet<String>,
+    health: Option<HealthReport>,
+    health_events: mpsc::Receiver<HealthReport>,
     installed_items: Vec<InstalledItem>,
     installed_previews: HashMap<PathBuf, Option<egui::TextureHandle>>,
     installed_root: Option<PathBuf>,
     installed_loaded_for: Option<PathBuf>,
     installed_error: Option<String>,
     installed_delete_confirm: Option<PathBuf>,
+    installed_search: String,
+    installed_sort: installed_tab::InstalledSort,
     installed_generation: u64,
     installed_scan: Option<InstalledScan>,
+    history_previews: HashMap<PathBuf, Option<egui::TextureHandle>>,
     update_events: mpsc::Receiver<UpdateEvent>,
     update_sender: mpsc::Sender<UpdateEvent>,
     update_info: Option<UpdateInfo>,
@@ -79,6 +103,8 @@ pub struct App {
     settings_test: TestState,
     show_password: bool,
     theme_preference: ThemePreference,
+    language: Language,
+    log_filter: LogFilter,
 
     url_input: String,
     input_error: Option<String>,
@@ -109,6 +135,12 @@ pub struct App {
 
     closing: bool,
     close_started_at: Option<f64>,
+    close_dialog: bool,
+    taskbar: Option<TaskbarProgress>,
+    taskbar_error_until: f64,
+    last_title: String,
+    last_progress: (ProgressState, u32),
+    focus_url: bool,
 
     focus_requested: Arc<AtomicBool>,
     window_checked: bool,
@@ -132,16 +164,26 @@ impl App {
             .storage
             .and_then(|storage| eframe::get_value(storage, eframe::APP_KEY))
             .unwrap_or_default();
+        i18n::set_language(persisted.language);
 
         let config_path = config::default_config_path();
         let loaded = load_configuration(&config_path);
         let settings = SettingsDraft::from_config_file(&loaded.file);
 
         let shared_config = Arc::new(Mutex::new(loaded.resolved.clone()));
-        let bridge = Bridge::new(cc.egui_ctx.clone(), Arc::clone(&shared_config));
+        let pause_flag = Arc::new(AtomicBool::new(false));
+        let bridge = Bridge::new(
+            cc.egui_ctx.clone(),
+            Arc::clone(&shared_config),
+            Arc::clone(&pause_flag),
+        );
         let bridge_error = bridge.startup_error().map(str::to_string);
         let theme_preference = persisted.theme;
         let theme = theme_preference.resolve(cc.egui_ctx.system_theme());
+
+        let (meta_sender, meta_events) = mpsc::channel();
+        let (health_sender, health_events) = mpsc::channel();
+        health::probe_async(health_sender, loaded.resolved.clone());
 
         let (update_sender, update_events) = mpsc::channel();
         updater::spawn_check(
@@ -153,16 +195,27 @@ impl App {
         let mut app = Self {
             bridge,
             bridge_error,
+            pause_flag,
+            paused: false,
             browser: None,
-            browser_pending_ids: Vec::new(),
+            captured: Vec::new(),
+            captured_selected: HashSet::new(),
+            meta_sender,
+            meta_events,
+            meta_requested: HashSet::new(),
+            health: None,
+            health_events,
             installed_items: Vec::new(),
             installed_previews: HashMap::new(),
             installed_root: None,
             installed_loaded_for: None,
             installed_error: None,
             installed_delete_confirm: None,
+            installed_search: String::new(),
+            installed_sort: installed_tab::InstalledSort::Newest,
             installed_generation: 0,
             installed_scan: None,
+            history_previews: HashMap::new(),
             update_events,
             update_sender,
             update_info: None,
@@ -184,6 +237,8 @@ impl App {
             settings_test: TestState::None,
             show_password: false,
             theme_preference,
+            language: persisted.language,
+            log_filter: LogFilter::All,
             url_input: String::new(),
             input_error: None,
             queue: persisted.queue,
@@ -206,6 +261,12 @@ impl App {
             animation_time: 0.0,
             closing: false,
             close_started_at: None,
+            close_dialog: false,
+            taskbar: None,
+            taskbar_error_until: 0.0,
+            last_title: String::new(),
+            last_progress: (ProgressState::None, u32::MAX),
+            focus_url: false,
             focus_requested,
             window_checked: false,
         };
@@ -582,6 +643,7 @@ impl App {
             item.target = None;
             item.finished_at = None;
             item.attempts = item.attempts.saturating_add(1);
+            item.reset_transfer();
         }
         self.cancel_flags.insert(job_id, Arc::clone(&cancel));
         self.stdin_senders.insert(job_id, stdin_sender);
@@ -736,12 +798,13 @@ impl App {
                 );
                 self.push_toast(
                     ToastKind::Success,
-                    "Wallpaper installed",
-                    format!("`{title}` is now available in myprojects."),
+                    i18n::t("toast.installed_title"),
+                    i18n::t("toast.installed_body").replace("{}", &title),
                     Some(ToastAction::OpenFolder(target)),
                 );
             }
             JobOutcome::Failed { error } => {
+                self.taskbar_error_until = self.animation_time as f64 + 12.0;
                 if let Some(item) = self.queue.iter_mut().find(|item| item.job_id == job_id) {
                     item.status = QueueStatus::Failed;
                     item.phase = "Failed".to_string();
@@ -863,7 +926,19 @@ impl App {
                         .iter_mut()
                         .find(|item| item.job_id == job_id && item.status.is_active())
                     {
-                        item.progress = percent.clamp(0.0, 1.0);
+                        item.observe_progress(percent);
+                    }
+                }
+                BridgeEvent::Transfer {
+                    job_id,
+                    bytes_per_second,
+                } => {
+                    if let Some(item) = self
+                        .queue
+                        .iter_mut()
+                        .find(|item| item.job_id == job_id && item.status.is_active())
+                    {
+                        item.rate_bps = Some(bytes_per_second);
                     }
                 }
                 BridgeEvent::SteamGuard { job_id } => {
@@ -920,18 +995,18 @@ impl App {
 
     fn handle_close_request(&mut self, context: &egui::Context) {
         let close_requested = context.input(|input| input.viewport().close_requested());
-        let has_active = self.queue.iter().any(|item| item.status.is_active());
+        let active: Vec<String> = self
+            .queue
+            .iter()
+            .filter(|item| item.status.is_active())
+            .map(QueueItem::display_title)
+            .collect();
 
-        if close_requested && !self.closing && has_active {
-            self.closing = true;
-            self.close_started_at = Some(context.input(|input| input.time));
-            self.cancel_all();
+        if close_requested && !self.closing && !active.is_empty() {
+            // Ask first: cancelling six seconds of download silently is worse
+            // than one dialog. The jobs keep running while it is open.
+            self.close_dialog = true;
             context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.push_log(
-                LogLevel::Info,
-                "App",
-                "Stopping active downloads before closing...",
-            );
             return;
         }
 
@@ -951,8 +1026,89 @@ impl App {
             } else {
                 context.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-        } else if close_requested {
-            self.cancel_all();
+        }
+    }
+
+    fn stop_and_close(&mut self, context: &egui::Context) {
+        self.close_dialog = false;
+        self.closing = true;
+        self.close_started_at = Some(context.input(|input| input.time));
+        self.cancel_all();
+        self.push_log(
+            LogLevel::Info,
+            "App",
+            "Stopping active downloads before closing...",
+        );
+    }
+
+    fn draw_close_dialog(&mut self, context: &egui::Context, palette: &Palette) {
+        if !self.close_dialog {
+            return;
+        }
+
+        let active: Vec<QueueItem> = self
+            .queue
+            .iter()
+            .filter(|item| item.status.is_active())
+            .cloned()
+            .collect();
+        let installing = active
+            .iter()
+            .any(|item| item.status == QueueStatus::Installing);
+        let mut keep = false;
+        let mut stop = false;
+
+        egui::Window::new(i18n::t("dialog.close_title"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(context, |ui| {
+                ui.set_width(400.0);
+                ui.label(
+                    RichText::new(i18n::t("dialog.close_body"))
+                        .size(12.0)
+                        .color(palette.muted),
+                );
+                ui.add_space(6.0);
+                for item in &active {
+                    ui.label(
+                        RichText::new(format!("#{}  {}", item.workshop_id, item.display_title()))
+                            .size(11.5)
+                            .color(palette.text),
+                    );
+                }
+                if installing {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(i18n::t("dialog.close_installing"))
+                            .size(11.5)
+                            .color(palette.warning),
+                    );
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button(i18n::t("dialog.close_keep")).clicked() {
+                        keep = true;
+                    }
+                    if !installing
+                        && ui
+                            .add(
+                                Button::new(i18n::t("dialog.close_stop"))
+                                    .fill(palette.error)
+                                    .stroke(Stroke::NONE),
+                            )
+                            .clicked()
+                    {
+                        stop = true;
+                    }
+                });
+            });
+
+        if keep {
+            self.close_dialog = false;
+        }
+        if stop {
+            self.stop_and_close(context);
         }
     }
 
@@ -983,30 +1139,78 @@ impl App {
 
         if let Some(err) = error {
             self.push_log(LogLevel::Error, "Browser", &err);
-            self.push_toast(ToastKind::Error, "Browser Error", err, None);
+            let title = i18n::t("toast.failed_title").to_string();
+            self.push_toast(ToastKind::Error, title, err, None);
         }
 
+        let mut added = 0;
         for id in ids {
-            if !self.browser_pending_ids.contains(&id) {
-                self.push_log(
-                    LogLevel::Info,
-                    "Browser",
-                    format!("Selected workshop item #{id} in browser"),
-                );
-                self.push_toast(
-                    ToastKind::Info,
-                    "Wallpaper selected",
-                    format!("Item #{id} ready to install from Browse tab."),
-                    None,
-                );
-                self.browser_pending_ids.push(id);
+            if self.captured.iter().any(|item| item.id == id) {
+                continue;
             }
+            self.push_log(
+                LogLevel::Info,
+                "Browser",
+                format!("Captured workshop item #{id}"),
+            );
+            self.captured.push(CapturedItem {
+                id,
+                title: None,
+                texture: None,
+                loading: false,
+                error: None,
+            });
+            added += 1;
+        }
+        if added > 0 {
+            self.captured_selected.clear();
         }
 
         if !is_alive {
             self.browser = None;
             self.push_log(LogLevel::Info, "Browser", "Workshop browser window closed.");
         }
+    }
+
+    /// Starts metadata fetches for captured links, off the UI thread.
+    fn request_captured_metadata(&mut self) {
+        for item in &mut self.captured {
+            if item.title.is_some() || item.loading || item.error.is_some() {
+                continue;
+            }
+            if self.meta_requested.contains(&item.id) {
+                continue;
+            }
+            self.meta_requested.insert(item.id.clone());
+            item.loading = true;
+
+            let sender = self.meta_sender.clone();
+            let id = item.id.clone();
+            thread::spawn(move || {
+                let meta = workshop_meta::fetch(&id);
+                let _ = sender.send((id, meta));
+            });
+        }
+    }
+
+    /// Picks up finished metadata fetches and uploads their preview exactly once.
+    fn drain_captured_metadata(&mut self, context: &egui::Context) {
+        while let Ok((id, meta)) = self.meta_events.try_recv() {
+            let texture = meta
+                .image
+                .and_then(|bytes| decode_texture(context, &id, &bytes));
+            if let Some(item) = self.captured.iter_mut().find(|item| item.id == id) {
+                item.title = meta.title;
+                item.texture = texture;
+                item.loading = false;
+                item.error = meta.error;
+            }
+        }
+    }
+
+    fn clear_captured(&mut self) {
+        self.captured.clear();
+        self.captured_selected.clear();
     }
 
     fn handle_browse_action(&mut self, action: browse::BrowseAction) {
@@ -1042,9 +1246,33 @@ impl App {
                 }
             }
             browse::BrowseAction::Enqueue(id) => {
-                self.browser_pending_ids.retain(|item| item != &id);
+                self.captured.retain(|item| item.id != id);
+                self.captured_selected.remove(&id);
                 self.enqueue(vec![id], "browser", false);
             }
+            browse::BrowseAction::EnqueueAll => {
+                let ids: Vec<String> = self.captured.iter().map(|item| item.id.clone()).collect();
+                self.clear_captured();
+                self.enqueue(ids, "browser", false);
+            }
+            browse::BrowseAction::EnqueueSelected => {
+                let ids: Vec<String> = self
+                    .captured
+                    .iter()
+                    .filter(|item| self.captured_selected.contains(&item.id))
+                    .map(|item| item.id.clone())
+                    .collect();
+                self.captured
+                    .retain(|item| !self.captured_selected.contains(&item.id));
+                self.captured_selected.clear();
+                self.enqueue(ids, "browser", false);
+            }
+            browse::BrowseAction::ToggleSelect(id) => {
+                if !self.captured_selected.insert(id.clone()) {
+                    self.captured_selected.remove(&id);
+                }
+            }
+            browse::BrowseAction::ClearCaptured => self.clear_captured(),
         }
     }
 
@@ -1100,6 +1328,38 @@ impl App {
             queue::QueueAction::OpenFolder(path) => self.open_folder(&path),
             queue::QueueAction::OpenWorkshop(id) => self.open_workshop_page(&id),
             queue::QueueAction::CopyId(id) => self.copy_workshop_id(context, &id),
+            queue::QueueAction::ClearFinished => self.clear_finished(),
+            queue::QueueAction::RetryFailed => self.retry_failed_jobs(),
+            queue::QueueAction::TogglePause => self.toggle_pause(),
+        }
+    }
+
+    /// Flips the pause switch. A running job always finishes; only the start of
+    /// the next job waits.
+    fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        self.pause_flag.store(self.paused, Ordering::Relaxed);
+        self.push_log(
+            LogLevel::Info,
+            "Queue",
+            if self.paused {
+                "Queue paused; the running job continues."
+            } else {
+                "Queue resumed."
+            },
+        );
+    }
+
+    fn retry_failed_jobs(&mut self) {
+        let failed: Vec<u64> = self
+            .queue
+            .iter()
+            .filter(|item| matches!(item.status, QueueStatus::Failed | QueueStatus::Cancelled))
+            .map(|item| item.job_id)
+            .collect();
+
+        for job_id in failed {
+            self.restart_job(job_id);
         }
     }
 
@@ -1112,6 +1372,7 @@ impl App {
             history::HistoryAction::Clear => {
                 if !self.history.is_empty() {
                     self.history.clear();
+                    self.history_previews.clear();
                     self.push_log(LogLevel::Info, "History", "Cleared download history.");
                     self.push_toast(
                         ToastKind::Info,
@@ -1230,6 +1491,16 @@ impl App {
             settings::SettingsAction::OpenConfig => self.open_config_file(),
             settings::SettingsAction::PickDepot => self.pick_depot_executable(),
             settings::SettingsAction::PickProjects => self.pick_myprojects_folder(),
+            settings::SettingsAction::RevealDepot => {
+                let base = self.config_path.parent().unwrap_or_else(|| Path::new("."));
+                let path = config::resolve_path(base, self.settings.depot_downloader_path.trim());
+                self.reveal_file(&path);
+            }
+            settings::SettingsAction::RevealProjects => {
+                let base = self.config_path.parent().unwrap_or_else(|| Path::new("."));
+                let path = config::resolve_path(base, self.settings.myprojects_path.trim());
+                self.open_folder(&path);
+            }
             settings::SettingsAction::ForgetPassword => self.forget_saved_password(),
         }
     }
@@ -1238,7 +1509,11 @@ impl App {
         match action {
             logs::LogAction::Copy => {
                 let mut text = String::new();
-                for entry in &self.logs {
+                for entry in self
+                    .logs
+                    .iter()
+                    .filter(|entry| self.log_filter.accepts(entry.level))
+                {
                     text.push_str(&entry.source);
                     text.push_str(": ");
                     text.push_str(&entry.message);
@@ -1247,16 +1522,55 @@ impl App {
                 context.copy_text(text);
                 self.push_toast(
                     ToastKind::Info,
-                    "Activity copied",
+                    i18n::t("toast.copied"),
                     "The activity log is on the clipboard.",
                     None,
                 );
             }
+            logs::LogAction::Save => self.save_log(),
             logs::LogAction::Clear => {
                 self.logs.clear();
             }
             logs::LogAction::Hide => {
                 self.log_visible = false;
+            }
+        }
+    }
+
+    /// Writes the full log next to config.toml and tells the user where.
+    fn save_log(&mut self) {
+        let mut text = String::new();
+        for entry in &self.logs {
+            text.push_str(&entry.source);
+            text.push_str(": ");
+            text.push_str(&entry.message);
+            text.push('\n');
+        }
+
+        let folder = self
+            .config_path
+            .parent()
+            .filter(|path| path.is_dir())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = folder.join(format!("wallpaper-workshop-log-{}.txt", now_unix_seconds()));
+
+        match fs::write(&path, text) {
+            Ok(()) => {
+                self.push_log(
+                    LogLevel::Info,
+                    "Activity",
+                    format!("Saved the activity log to `{}`", path.display()),
+                );
+                self.push_toast(
+                    ToastKind::Success,
+                    "Log saved",
+                    path.display().to_string(),
+                    None,
+                );
+            }
+            Err(error) => {
+                self.show_error_toast(&friendly_anyhow(&anyhow::Error::new(error)), None);
             }
         }
     }
@@ -1271,7 +1585,18 @@ impl App {
                 match action {
                     ToastAction::OpenFolder(path) => self.open_folder(&path),
                     ToastAction::Retry(workshop_id) => {
-                        self.enqueue(vec![workshop_id], "toast", true);
+                        if let Some(item) = self.queue.iter().find(|item| {
+                            item.workshop_id == workshop_id
+                                && matches!(
+                                    item.status,
+                                    QueueStatus::Failed | QueueStatus::Cancelled
+                                )
+                        }) {
+                            let job_id = item.job_id;
+                            self.restart_job(job_id);
+                        } else {
+                            self.enqueue(vec![workshop_id], "toast", true);
+                        }
                     }
                     ToastAction::OpenSettings => {
                         self.tab = Tab::Settings;
@@ -1590,6 +1915,8 @@ impl App {
             previews: &mut self.installed_previews,
             error: error.as_deref(),
             root: root.as_deref(),
+            search: &mut self.installed_search,
+            sort: &mut self.installed_sort,
         };
         if let Some(action) = installed_tab::show(ui, view, palette) {
             self.handle_installed_action(context, action);
@@ -1634,12 +1961,17 @@ impl App {
             .show(context, |ui| {
                 ui.set_width(340.0);
                 ui.label(
-                    RichText::new("Delete this folder from myprojects?")
+                    RichText::new(i18n::t("dialog.delete_title"))
                         .strong()
                         .color(palette.text),
                 );
                 ui.add_space(4.0);
                 ui.label(RichText::new(&name).size(12.5).color(palette.text));
+                ui.label(
+                    RichText::new(i18n::t("dialog.delete_body"))
+                        .size(11.5)
+                        .color(palette.muted),
+                );
                 ui.label(
                     RichText::new(path.display().to_string())
                         .size(11.0)
@@ -1649,7 +1981,7 @@ impl App {
                 ui.horizontal(|ui| {
                     let delete = ui.add(
                         Button::new(
-                            RichText::new("Delete folder")
+                            RichText::new(i18n::t("dialog.delete_confirm"))
                                 .strong()
                                 .color(Color32::WHITE),
                         )
@@ -1659,7 +1991,7 @@ impl App {
                     if delete.clicked() {
                         confirm = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(i18n::t("common.cancel")).clicked() {
                         cancel = true;
                     }
                 });
@@ -1686,7 +2018,7 @@ impl App {
             return;
         }
 
-        match fs::remove_dir_all(path) {
+        match trash::delete(path) {
             Ok(()) => {
                 self.installed_items.retain(|item| item.path != path);
                 self.installed_previews.remove(path);
@@ -1703,12 +2035,12 @@ impl App {
                 self.push_log(
                     LogLevel::Success,
                     "Installed",
-                    format!("Deleted `{}`", path.display()),
+                    format!("Moved `{}` to the Recycle Bin", path.display()),
                 );
                 self.push_toast(
                     ToastKind::Success,
-                    "Wallpaper deleted",
-                    format!("Removed `{name}` from myprojects."),
+                    i18n::t("toast.deleted_title"),
+                    format!("`{name}` can be restored from the Recycle Bin."),
                     None,
                 );
                 self.refresh_installed();
@@ -1741,6 +2073,20 @@ impl App {
         match open_in_explorer(path) {
             Ok(()) => {}
             Err(message) => self.folder_error(message),
+        }
+    }
+
+    /// Opens Explorer with the file already selected.
+    fn reveal_file(&mut self, path: &Path) {
+        let Ok(absolute) = explorer_argument(path) else {
+            self.open_folder(path.parent().unwrap_or(path));
+            return;
+        };
+        let mut command = Command::new("explorer");
+        command.arg(format!("/select,{}", absolute.display()));
+        match command.spawn() {
+            Ok(_) => {}
+            Err(message) => self.folder_error(format!("Explorer could not be started: {message}")),
         }
     }
 
@@ -1783,6 +2129,210 @@ impl App {
         }
     }
 
+    fn poll_health(&mut self) {
+        while let Ok(report) = self.health_events.try_recv() {
+            for check in report.problems() {
+                self.push_log(
+                    LogLevel::Warning,
+                    "Health",
+                    format!("{}: {}", check.label, check.detail),
+                );
+            }
+            self.health = Some(report);
+        }
+    }
+
+    fn draw_health_strip(&mut self, context: &egui::Context, palette: &Palette) {
+        let Some(report) = self.health.clone() else {
+            return;
+        };
+        let mut open_settings = false;
+
+        egui::TopBottomPanel::top("health_strip")
+            .frame(
+                Frame::new()
+                    .fill(palette.panel)
+                    .inner_margin(Margin::symmetric(18, 5)),
+            )
+            .show(context, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if report.all_ok() {
+                        widgets::badge(ui, i18n::t("health.all_ok"), palette.success);
+                    } else {
+                        for check in &report.checks {
+                            let (color, text) = if check.ok {
+                                (palette.success, format!("{} ok", check.label))
+                            } else {
+                                (palette.error, check.label.to_string())
+                            };
+                            let response = ui
+                                .add(egui::Label::new(
+                                    RichText::new(text).size(11.0).color(color),
+                                ))
+                                .on_hover_text(&check.detail);
+                            let clickable = matches!(
+                                check.fix,
+                                HealthFix::Settings
+                                    | HealthFix::InstallDotnet
+                                    | HealthFix::InstallWebview2
+                            );
+                            if clickable {
+                                let response = response
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .interact(egui::Sense::click());
+                                if response.clicked() {
+                                    match check.fix {
+                                        HealthFix::Settings => open_settings = true,
+                                        HealthFix::InstallDotnet => {
+                                            let _ = open_in_browser(
+                                                "https://dotnet.microsoft.com/download/dotnet/9.0",
+                                            );
+                                        }
+                                        HealthFix::InstallWebview2 => {
+                                            let _ = open_in_browser(
+                                                "https://developer.microsoft.com/microsoft-edge/webview2/",
+                                            );
+                                        }
+                                        HealthFix::None => {}
+                                    }
+                                }
+                            }
+                        }
+                        if ui.small_button(i18n::t("health.fix")).clicked() {
+                            open_settings = true;
+                        }
+                    }
+                });
+            });
+
+        if open_settings {
+            self.tab = Tab::Settings;
+        }
+    }
+
+    /// Global keyboard layer. Text fields keep their own editing keys; only
+    /// shortcuts that egui has not consumed fire here.
+    fn handle_keyboard(&mut self, context: &egui::Context) {
+        let escape = context.input(|input| input.key_pressed(egui::Key::Escape));
+        if escape {
+            if self.steam_guard.is_some() {
+                if let Some(prompt) = self.steam_guard.take() {
+                    self.cancel_job(prompt.job_id);
+                }
+                return;
+            }
+            if self.installed_delete_confirm.is_some() {
+                self.installed_delete_confirm = None;
+                return;
+            }
+            if !self.shortcut_prompted {
+                self.shortcut_prompted = true;
+                return;
+            }
+            if self.update_info.is_some() {
+                self.cancel_update();
+                return;
+            }
+            if self.close_dialog {
+                self.close_dialog = false;
+                return;
+            }
+        }
+
+        if context.wants_keyboard_input() {
+            return;
+        }
+
+        let (open_browser, focus_link, focus_history, open_settings, paste) =
+            context.input(|input| {
+                let command = input.modifiers.command;
+                let paste = input.events.iter().rev().find_map(|event| match event {
+                    egui::Event::Paste(text) => Some(text.clone()),
+                    _ => None,
+                });
+                (
+                    command && input.key_pressed(egui::Key::O),
+                    command && input.key_pressed(egui::Key::L),
+                    command && input.key_pressed(egui::Key::F),
+                    command
+                        && (input.key_pressed(egui::Key::Comma) || input.key_pressed(egui::Key::S)),
+                    paste,
+                )
+            });
+
+        if open_browser {
+            self.handle_browse_action(browse::BrowseAction::OpenBrowser);
+        }
+        if focus_link {
+            self.tab = Tab::Queue;
+            self.focus_url = true;
+        }
+        if focus_history {
+            self.tab = Tab::History;
+        }
+        if open_settings {
+            if self.tab == Tab::Settings {
+                self.save_settings();
+            } else {
+                self.tab = Tab::Settings;
+            }
+        }
+        if let Some(text) = paste {
+            let ids = parse_workshop_ids(&text);
+            if !ids.is_empty() {
+                self.enqueue(ids, "paste", false);
+            }
+        }
+    }
+
+    /// Keeps the window title and the Windows taskbar progress in step with
+    /// the queue. Title updates only on change; taskbar calls only when the
+    /// fraction actually moved.
+    fn update_window_chrome(&mut self, context: &egui::Context, frame: &mut eframe::Frame) {
+        if self.taskbar.is_none() {
+            self.taskbar = Some(TaskbarProgress::new(frame));
+        }
+
+        let active: Vec<&QueueItem> = self
+            .queue
+            .iter()
+            .filter(|item| item.status.is_active())
+            .collect();
+        let running = active
+            .iter()
+            .find(|item| item.status == QueueStatus::Downloading)
+            .copied();
+
+        let title = if !active.is_empty() {
+            format!("{} downloading - Wallpaper Workshop", active.len())
+        } else {
+            "Wallpaper Workshop".to_string()
+        };
+        if title != self.last_title {
+            context.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.last_title = title;
+        }
+
+        let now = context.input(|input| input.time);
+        let (state, fraction) = if let Some(item) = running {
+            (ProgressState::Normal, item.progress)
+        } else if !active.is_empty() {
+            (ProgressState::Paused, 0.0)
+        } else if now < self.taskbar_error_until {
+            (ProgressState::Error, 1.0)
+        } else {
+            (ProgressState::None, 0.0)
+        };
+
+        let bucket = (fraction.clamp(0.0, 1.0) * 1_000.0) as u32;
+        if self.last_progress != (state, bucket) {
+            if let Some(taskbar) = &mut self.taskbar {
+                taskbar.set(state, Some(fraction));
+            }
+            self.last_progress = (state, bucket);
+        }
+    }
+
     fn draw(&mut self, context: &egui::Context) {
         let resolved_theme = self.theme_preference.resolve(context.system_theme());
         if self.theme != resolved_theme {
@@ -1819,6 +2369,8 @@ impl App {
                 ui.separator();
             });
 
+        self.draw_health_strip(context, &palette);
+
         if self.log_visible {
             egui::TopBottomPanel::bottom("activity_panel")
                 .resizable(true)
@@ -1830,7 +2382,13 @@ impl App {
                         .inner_margin(Margin::symmetric(16, 10)),
                 )
                 .show(context, |ui| {
-                    let action = logs::show(ui, &self.logs, &mut self.auto_scroll, &palette);
+                    let action = logs::show(
+                        ui,
+                        &self.logs,
+                        &mut self.auto_scroll,
+                        &mut self.log_filter,
+                        &palette,
+                    );
                     if let Some(action) = action {
                         self.handle_log_action(context, action);
                     }
@@ -1863,7 +2421,7 @@ impl App {
                 match self.tab {
                     Tab::Queue => self.draw_queue(ui, context, &palette),
                     Tab::History => self.draw_history(ui, context, &palette),
-                    Tab::Browse => self.draw_browse(ui, &palette),
+                    Tab::Browse => self.draw_browse(ui, context, &palette),
                     Tab::Installed => self.draw_installed(ui, context, &palette),
                     Tab::Settings => self.draw_settings(ui, &palette),
                 }
@@ -1876,6 +2434,7 @@ impl App {
 
         self.draw_steam_guard(context, &palette);
         self.draw_installed_delete_confirm(context, &palette);
+        self.draw_close_dialog(context, &palette);
 
         if self.drag_hover {
             drag_overlay::show(context, &palette);
@@ -1927,8 +2486,8 @@ impl App {
                         self.tab = Tab::History;
                     }
 
-                    let browse_badge = if !self.browser_pending_ids.is_empty() {
-                        Some(self.browser_pending_ids.len().to_string())
+                    let browse_badge = if !self.captured.is_empty() {
+                        Some(self.captured.len().to_string())
                     } else if self.browser.as_ref().is_some_and(|b| b.is_alive()) {
                         Some("open".to_string())
                     } else {
@@ -1986,33 +2545,30 @@ impl App {
         self.draw_input(ui, palette);
         ui.add_space(6.0);
 
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Download queue")
-                    .size(15.0)
-                    .strong()
-                    .color(palette.text),
-            );
+        let total = self.queue.len();
+        let finished = self
+            .queue
+            .iter()
+            .filter(|item| !item.status.is_active())
+            .count();
+        let failed = self
+            .queue
+            .iter()
+            .filter(|item| matches!(item.status, QueueStatus::Failed | QueueStatus::Cancelled))
+            .count();
 
-            let finished = self
-                .queue
-                .iter()
-                .filter(|item| !item.status.is_active())
-                .count();
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if finished > 0 && ui.button("Clear finished").clicked() {
-                    self.clear_finished();
-                }
-                if finished > 0 {
-                    ui.label(
-                        RichText::new(format!("{finished} finished"))
-                            .size(11.5)
-                            .color(palette.muted),
-                    );
-                }
-            });
-        });
+        if let Some(action) = queue::toolbar(
+            ui,
+            queue::QueueToolbar {
+                total,
+                finished,
+                failed,
+                paused: self.paused,
+            },
+            palette,
+        ) {
+            self.handle_queue_action(context, action);
+        }
 
         ui.add_space(4.0);
 
@@ -2035,16 +2591,16 @@ impl App {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Add a wallpaper")
+                    RichText::new(i18n::t("queue.add_title"))
                         .size(15.0)
                         .strong()
                         .color(palette.text),
                 );
                 if count > 0 {
                     let text = if count == 1 {
-                        format!("Item #{} detected", detected_ids[0])
+                        i18n::t("queue.detected_one").replace("{}", &detected_ids[0])
                     } else {
-                        format!("{count} items detected")
+                        i18n::t("queue.detected_many").replace("{}", &count.to_string())
                     };
                     widgets::badge(ui, &text, palette.success);
                 }
@@ -2065,13 +2621,17 @@ impl App {
                 let clear_width = if has_text { 52.0 } else { 0.0 };
                 let input_width =
                     (ui.available_width() - button_width - clear_width - 12.0).max(160.0);
+                let focus = std::mem::take(&mut self.focus_url);
 
                 let response = ui.add_sized(
                     [input_width, 32.0],
                     TextEdit::singleline(&mut self.url_input)
                         .id(Id::new("workshop_input"))
-                        .hint_text("https://steamcommunity.com/sharedfiles/filedetails/?id=..."),
+                        .hint_text(i18n::t("queue.placeholder")),
                 );
+                if focus {
+                    response.request_focus();
+                }
                 if response.changed() {
                     self.input_error = None;
                 }
@@ -2079,15 +2639,20 @@ impl App {
                     submit = true;
                 }
 
-                if has_text && ui.button("Clear").on_hover_text("Clear input").clicked() {
+                if has_text
+                    && ui
+                        .button(i18n::t("common.clear"))
+                        .on_hover_text(i18n::t("queue.clear_input"))
+                        .clicked()
+                {
                     self.url_input.clear();
                     self.input_error = None;
                 }
 
                 let btn_text = if count > 1 {
-                    format!("Add {count} items")
+                    i18n::t("queue.add_many").replace("{}", &count.to_string())
                 } else {
-                    "Add to queue".to_string()
+                    i18n::t("queue.add").to_string()
                 };
 
                 let add = ui.add(
@@ -2131,6 +2696,7 @@ impl App {
                         entries: &self.history,
                         search: &mut self.history_search,
                         filter: &mut self.history_filter,
+                        previews: &mut self.history_previews,
                     },
                     palette,
                 );
@@ -2140,17 +2706,30 @@ impl App {
             });
     }
 
-    fn draw_browse(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+    fn draw_browse(&mut self, ui: &mut egui::Ui, context: &egui::Context, palette: &Palette) {
         egui::ScrollArea::vertical()
             .id_salt("browse_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let browser_open = self.browser.as_ref().is_some_and(|b| b.is_alive());
+
+                let entries: Vec<browse::BrowseEntry<'_>> = self
+                    .captured
+                    .iter()
+                    .map(|item| browse::BrowseEntry {
+                        id: &item.id,
+                        title: item.title.as_deref(),
+                        preview: item.texture.as_ref(),
+                        loading: item.loading,
+                    })
+                    .collect();
+
                 let action = browse::show(
                     ui,
                     browse::BrowseView {
                         browser_open,
-                        pending_ids: &self.browser_pending_ids,
+                        entries: &entries,
+                        selected: &self.captured_selected,
                         history: &self.history,
                     },
                     palette,
@@ -2159,6 +2738,10 @@ impl App {
                     self.handle_browse_action(action);
                 }
             });
+
+        if self.captured.iter().any(|item| item.loading) {
+            context.request_repaint_after(Duration::from_millis(250));
+        }
     }
 
     fn draw_settings(&mut self, ui: &mut egui::Ui, palette: &Palette) {
@@ -2175,6 +2758,7 @@ impl App {
                         test_state: &self.settings_test,
                         show_password: &mut self.show_password,
                         theme_preference: &mut self.theme_preference,
+                        language: &mut self.language,
                         config_error: self.config_error.as_ref(),
                     },
                     palette,
@@ -2397,6 +2981,7 @@ impl App {
             return;
         };
         let state = self.update_state.clone();
+        let busy = self.active_jobs() > 0;
         let screen = context.screen_rect();
 
         egui::Area::new(Id::new("update_dim"))
@@ -2423,30 +3008,70 @@ impl App {
             .show(context, |ui| {
                 ui.set_width(430.0);
                 ui.label(
-                    RichText::new(format!("Version {} is available.", info.version))
+                    RichText::new(i18n::t("dialog.update_title"))
                         .size(17.0)
                         .strong()
                         .color(palette.text),
                 );
                 ui.label(
-                    RichText::new(format!(
-                        "You are running {}. The update is downloaded to a temporary folder and installed on restart.",
-                        env!("CARGO_PKG_VERSION")
-                    ))
+                    RichText::new(
+                        i18n::t("dialog.update_body").replace("{}", &info.version),
+                    )
                     .size(12.0)
                     .color(palette.muted),
                 );
+                if let Some(size) = info.asset_size {
+                    ui.label(
+                        RichText::new(
+                            i18n::t("dialog.update_size")
+                                .replace("{}", &crate::model::format_size(size)),
+                        )
+                        .size(11.5)
+                        .color(palette.muted),
+                    );
+                }
+
+                if let Some(body) = info.body.as_deref().filter(|body| !body.trim().is_empty()) {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(i18n::t("dialog.update_notes"))
+                            .size(12.0)
+                            .strong()
+                            .color(palette.text),
+                    );
+                    egui::ScrollArea::vertical()
+                        .id_salt("update_notes")
+                        .max_height(150.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(body).size(11.5).color(palette.muted),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
+
                 ui.add_space(8.0);
 
                 match &state {
                     UpdateState::Available => {
-                        ui.label(
-                            RichText::new(
-                                "Update now? The app will restart when the download finishes.",
-                            )
-                            .size(12.5)
-                            .color(palette.text),
-                        );
+                        if busy {
+                            ui.label(
+                                RichText::new(i18n::t("dialog.update_busy"))
+                                    .size(12.0)
+                                    .color(palette.warning),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(
+                                    "Update now? The app will restart when the download finishes.",
+                                )
+                                .size(12.5)
+                                .color(palette.text),
+                            );
+                        }
                     }
                     UpdateState::Downloading(progress) => {
                         ui.label(
@@ -2494,19 +3119,18 @@ impl App {
                 ui.horizontal(|ui| {
                     match &state {
                         UpdateState::Available => {
-                            if ui
-                                .add(
-                                    Button::new(
-                                        RichText::new("Update")
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(palette.accent)
-                                    .stroke(Stroke::NONE)
-                                    .min_size(Vec2::new(108.0, 30.0)),
+                            let update = ui.add_enabled(
+                                !busy,
+                                Button::new(
+                                    RichText::new(i18n::t("dialog.update_now"))
+                                        .strong()
+                                        .color(Color32::WHITE),
                                 )
-                                .clicked()
-                            {
+                                .fill(palette.accent)
+                                .stroke(Stroke::NONE)
+                                .min_size(Vec2::new(108.0, 30.0)),
+                            );
+                            if update.clicked() {
                                 start = true;
                             }
                         }
@@ -2548,7 +3172,7 @@ impl App {
                         }
                     }
 
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(i18n::t("common.cancel")).clicked() {
                         cancel = true;
                     }
                 });
@@ -2580,7 +3204,7 @@ impl App {
             let mut submit = false;
             let mut cancel = false;
 
-            egui::Window::new("Steam Guard")
+            egui::Window::new(i18n::t("dialog.guard_title"))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
@@ -2696,8 +3320,9 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, context: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_installed_scan();
+        self.poll_health();
         if self.installed_scan.is_some() {
             context.request_repaint_after(Duration::from_millis(120));
         }
@@ -2713,12 +3338,16 @@ impl eframe::App for App {
         self.clamp_window_to_monitor(context);
 
         self.handle_close_request(context);
+        self.handle_keyboard(context);
         self.tick(context);
         self.handle_drop(context);
         self.drain_bridge();
         self.drain_update_events(context);
         self.maybe_show_pending_update();
         self.poll_browser();
+        self.request_captured_metadata();
+        self.drain_captured_metadata(context);
+        self.update_window_chrome(context, frame);
         self.draw(context);
         self.request_repaint(context);
     }
@@ -2726,6 +3355,7 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         let state = PersistedState {
             theme: self.theme_preference,
+            language: self.language,
             tab: self.tab,
             log_visible: self.log_visible,
             auto_scroll: self.auto_scroll,
@@ -2914,6 +3544,32 @@ fn explorer_argument(path: &Path) -> Result<PathBuf, String> {
     Ok(PathBuf::from(text.replace('/', "\\")))
 }
 
+/// Decodes a small preview image into a texture. Oversized or undecodable
+/// images return `None` so the UI falls back to the letter placeholder.
+fn decode_texture(context: &egui::Context, id: &str, bytes: &[u8]) -> Option<egui::TextureHandle> {
+    const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_DIMENSION: u32 = 4096;
+
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+
+    let image = image::load_from_memory(bytes).ok()?;
+    let rgba = image.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return None;
+    }
+
+    let pixels =
+        egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], rgba.as_raw());
+    Some(context.load_texture(
+        format!("workshop-preview-{id}"),
+        pixels,
+        egui::TextureOptions::LINEAR,
+    ))
+}
+
 /// Decodes the app icon once and uploads it as a texture for the header.
 fn load_logo(context: &egui::Context) -> egui::TextureHandle {
     let fallback = || {
@@ -2962,6 +3618,7 @@ mod tests {
     fn sample_persisted_state() -> PersistedState {
         PersistedState {
             theme: ThemePreference::Light,
+            language: Language::English,
             tab: Tab::Queue,
             log_visible: true,
             auto_scroll: true,
@@ -2981,6 +3638,9 @@ mod tests {
                     added_at: 1_794_400_000,
                     finished_at: Some(1_794_400_100),
                     attempts: 1,
+                    rate_bps: None,
+                    eta_seconds: None,
+                    eta_sample: None,
                 },
                 QueueItem {
                     job_id: 2,
@@ -3000,6 +3660,9 @@ mod tests {
                     added_at: 1_794_400_000,
                     finished_at: Some(1_794_400_200),
                     attempts: 2,
+                    rate_bps: None,
+                    eta_seconds: None,
+                    eta_sample: None,
                 },
             ],
             history: vec![

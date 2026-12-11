@@ -34,6 +34,10 @@ pub struct UpdateInfo {
     pub release_url: String,
     /// `sha256:<hex>` from the GitHub release asset, when present.
     pub digest: Option<String>,
+    /// Release notes as written on GitHub.
+    pub body: Option<String>,
+    /// ZIP size in bytes, when GitHub reports it.
+    pub asset_size: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +63,8 @@ struct Release {
     html_url: String,
     #[serde(default)]
     assets: Vec<Asset>,
+    #[serde(default)]
+    body: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,6 +73,8 @@ struct Asset {
     browser_download_url: String,
     #[serde(default)]
     digest: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
 }
 
 /// Debug builds only check when explicitly asked, so development runs do not
@@ -130,6 +138,8 @@ fn check_latest(current: &str) -> Result<Option<UpdateInfo>, String> {
         zip_url: asset.browser_download_url.clone(),
         release_url: release.html_url.clone(),
         digest: asset.digest.clone(),
+        body: release.body.clone(),
+        asset_size: asset.size,
     }))
 }
 

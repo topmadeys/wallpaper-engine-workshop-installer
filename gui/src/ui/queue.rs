@@ -1,9 +1,11 @@
-//! Queue cards with live progress, cancellation, retry, and install actions.
+//! Queue toolbar and cards with live progress, cancellation, retry, and
+//! install actions.
 
 use std::path::PathBuf;
 
 use egui::{Align, Button, Layout, RichText, Spinner, Ui};
 
+use crate::i18n;
 use crate::model::{relative_time, QueueItem, QueueStatus};
 use crate::theme::{status_color, Palette};
 use crate::ui::widgets;
@@ -15,6 +17,53 @@ pub enum QueueAction {
     OpenFolder(PathBuf),
     OpenWorkshop(String),
     CopyId(String),
+    ClearFinished,
+    RetryFailed,
+    TogglePause,
+}
+
+pub struct QueueToolbar {
+    pub total: usize,
+    pub finished: usize,
+    pub failed: usize,
+    pub paused: bool,
+}
+
+pub fn toolbar(ui: &mut Ui, state: QueueToolbar, palette: &Palette) -> Option<QueueAction> {
+    let mut action = None;
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(i18n::t("queue.item_count").replace("{}", &state.total.to_string()))
+                .size(12.0)
+                .color(palette.muted),
+        );
+        if state.paused {
+            widgets::badge(ui, i18n::t("queue.paused"), palette.warning);
+        }
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let resume = state.paused;
+            let label = if resume {
+                i18n::t("queue.resume")
+            } else {
+                i18n::t("queue.pause")
+            };
+            if ui.button(label).clicked() {
+                action = Some(QueueAction::TogglePause);
+            }
+
+            if state.failed > 0 && ui.button(i18n::t("queue.retry_failed")).clicked() {
+                action = Some(QueueAction::RetryFailed);
+            }
+
+            if state.finished > 0 && ui.button(i18n::t("queue.clear_finished")).clicked() {
+                action = Some(QueueAction::ClearFinished);
+            }
+        });
+    });
+
+    action
 }
 
 pub fn show(ui: &mut Ui, items: &[QueueItem], palette: &Palette, time: f32) -> Option<QueueAction> {
@@ -22,8 +71,8 @@ pub fn show(ui: &mut Ui, items: &[QueueItem], palette: &Palette, time: f32) -> O
         widgets::empty_state(
             ui,
             palette,
-            "Nothing in the queue",
-            "Paste a Workshop link above, or drop one anywhere in the window.",
+            i18n::t("queue.empty_title"),
+            i18n::t("queue.empty_body"),
         );
         return None;
     }
@@ -49,7 +98,7 @@ pub fn show(ui: &mut Ui, items: &[QueueItem], palette: &Palette, time: f32) -> O
                             .strong()
                             .color(palette.text),
                     );
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let id_resp = ui
                             .add(
                                 egui::Label::new(
@@ -124,6 +173,9 @@ pub fn show(ui: &mut Ui, items: &[QueueItem], palette: &Palette, time: f32) -> O
                             .color(palette.muted),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(transfer) = item.transfer_text() {
+                            ui.label(RichText::new(transfer).size(11.5).color(palette.muted));
+                        }
                         ui.label(
                             RichText::new(item.progress_text())
                                 .monospace()
@@ -143,7 +195,7 @@ pub fn show(ui: &mut Ui, items: &[QueueItem], palette: &Palette, time: f32) -> O
             ui.horizontal_wrapped(|ui| {
                 match item.status {
                     QueueStatus::Queued | QueueStatus::Preparing | QueueStatus::Downloading => {
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(i18n::t("queue.cancel")).clicked() {
                             action = Some(QueueAction::Cancel(item.job_id));
                         }
                     }
@@ -162,7 +214,7 @@ pub fn show(ui: &mut Ui, items: &[QueueItem], palette: &Palette, time: f32) -> O
                         );
                     }
                     QueueStatus::Installed => {
-                        if ui.button("Open folder").clicked() {
+                        if ui.button(i18n::t("queue.open_folder")).clicked() {
                             if let Some(target) = &item.target {
                                 action = Some(QueueAction::OpenFolder(target.clone()));
                             }
@@ -170,27 +222,27 @@ pub fn show(ui: &mut Ui, items: &[QueueItem], palette: &Palette, time: f32) -> O
                         if ui.button("Install again").clicked() {
                             action = Some(QueueAction::Retry(item.job_id));
                         }
-                        if ui.button("Remove").clicked() {
+                        if ui.button(i18n::t("queue.remove")).clicked() {
                             action = Some(QueueAction::Remove(item.job_id));
                         }
                     }
                     QueueStatus::Failed | QueueStatus::Cancelled => {
                         if ui
-                            .add(Button::new(RichText::new("Retry").strong()))
+                            .add(Button::new(RichText::new(i18n::t("common.retry")).strong()))
                             .clicked()
                         {
                             action = Some(QueueAction::Retry(item.job_id));
                         }
-                        if ui.button("Remove").clicked() {
+                        if ui.button(i18n::t("queue.remove")).clicked() {
                             action = Some(QueueAction::Remove(item.job_id));
                         }
                     }
                 }
 
-                if ui.button("View on Workshop").clicked() {
+                if ui.button(i18n::t("queue.view_workshop")).clicked() {
                     action = Some(QueueAction::OpenWorkshop(item.workshop_id.clone()));
                 }
-                if ui.button("Copy ID").clicked() {
+                if ui.button(i18n::t("queue.copy_id")).clicked() {
                     action = Some(QueueAction::CopyId(item.workshop_id.clone()));
                 }
             });

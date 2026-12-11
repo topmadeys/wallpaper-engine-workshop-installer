@@ -1,20 +1,24 @@
 //! Desktop frontend for the Wallpaper Workshop Installer.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod app;
 mod bridge;
 mod browser;
 mod errors;
+mod health;
+mod i18n;
 mod installed;
 mod model;
 mod shortcut;
 mod single_instance;
+mod taskbar;
 mod theme;
 mod ui;
 mod updater;
 mod workshop_browser;
+mod workshop_meta;
 
 fn main() -> eframe::Result<()> {
     // The Workshop browser is this same executable, launched as a child

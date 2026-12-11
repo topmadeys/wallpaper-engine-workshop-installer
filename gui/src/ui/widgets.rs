@@ -2,8 +2,9 @@
 
 use egui::{Color32, CornerRadius, Frame, Label, Margin, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
+use crate::i18n;
 use crate::model::{FriendlyError, LogLevel, QueueStatus};
-use crate::theme::{status_color, Palette};
+use crate::theme::{focus_stroke, status_color, Palette};
 
 pub fn card_frame(palette: &Palette) -> Frame {
     Frame::new()
@@ -76,7 +77,14 @@ pub fn callout(ui: &mut Ui, color: Color32, title: &str, message: &str, palette:
         .inner_margin(Margin::symmetric(12, 9))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).size(12.5).strong().color(color));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).size(12.5).strong().color(color));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button(i18n::t("common.copy")).clicked() {
+                        ui.ctx().copy_text(format!("{title}\n\n{message}"));
+                    }
+                });
+            });
             ui.add(Label::new(RichText::new(message).size(12.0).color(palette.text)).wrap());
         });
 }
@@ -146,6 +154,15 @@ pub fn tab_button(
     } else if response.hovered() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(7), palette.card_hover);
+    }
+
+    if response.hovered() {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(7),
+            focus_stroke(palette),
+            egui::StrokeKind::Inside,
+        );
     }
 
     let label_pos = egui::pos2(rect.left() + pad_x, rect.center().y - galley.size().y * 0.5);
