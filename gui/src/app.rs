@@ -18,7 +18,7 @@ use wallpaper_workshop_installer::workshop;
 
 use crate::bridge::{Bridge, BridgeEvent, JobOutcome, JobRequest};
 use crate::errors::friendly_anyhow;
-use crate::health::{self, HealthFix, HealthReport};
+use crate::health::{self, HealthReport};
 use crate::i18n::{self, Language};
 use crate::installed::{self, InstalledItem};
 use crate::model::{
@@ -69,6 +69,7 @@ pub struct App {
     meta_events: mpsc::Receiver<(String, WorkshopMeta)>,
     meta_requested: HashSet<String>,
     health: Option<HealthReport>,
+    health_sender: mpsc::Sender<HealthReport>,
     health_events: mpsc::Receiver<HealthReport>,
     installed_items: Vec<InstalledItem>,
     installed_previews: HashMap<PathBuf, Option<egui::TextureHandle>>,
@@ -183,7 +184,7 @@ impl App {
 
         let (meta_sender, meta_events) = mpsc::channel();
         let (health_sender, health_events) = mpsc::channel();
-        health::probe_async(health_sender, loaded.resolved.clone());
+        health::probe_async(health_sender.clone(), loaded.resolved.clone());
 
         let (update_sender, update_events) = mpsc::channel();
         updater::spawn_check(
@@ -204,6 +205,7 @@ impl App {
             meta_events,
             meta_requested: HashSet::new(),
             health: None,
+            health_sender,
             health_events,
             installed_items: Vec::new(),
             installed_previews: HashMap::new(),
@@ -1502,6 +1504,13 @@ impl App {
                 self.open_folder(&path);
             }
             settings::SettingsAction::ForgetPassword => self.forget_saved_password(),
+            settings::SettingsAction::RecheckHealth => self.recheck_health(),
+            settings::SettingsAction::InstallDotnet => {
+                let _ = open_in_browser("https://dotnet.microsoft.com/download/dotnet/9.0");
+            }
+            settings::SettingsAction::InstallWebview2 => {
+                let _ = open_in_browser("https://developer.microsoft.com/microsoft-edge/webview2/");
+            }
         }
     }
 
@@ -1723,6 +1732,7 @@ impl App {
                 }
                 self.set_config(Some(resolved));
                 self.config_error = None;
+                self.recheck_health();
                 self.settings_test = TestState::Ok(
                     "Settings saved and paths validated. New downloads use them immediately."
                         .to_string(),
@@ -1761,6 +1771,7 @@ impl App {
                     Ok(resolved) => {
                         self.set_config(Some(resolved));
                         self.config_error = None;
+                        self.recheck_health();
                         self.push_log(
                             LogLevel::Success,
                             "Settings",
@@ -2135,79 +2146,18 @@ impl App {
                 self.push_log(
                     LogLevel::Warning,
                     "Health",
-                    format!("{}: {}", check.label, check.detail),
+                    format!("{}: {}", i18n::t(check.label), check.detail),
                 );
             }
             self.health = Some(report);
         }
     }
 
-    fn draw_health_strip(&mut self, context: &egui::Context, palette: &Palette) {
-        let Some(report) = self.health.clone() else {
-            return;
-        };
-        let mut open_settings = false;
-
-        egui::TopBottomPanel::top("health_strip")
-            .frame(
-                Frame::new()
-                    .fill(palette.panel)
-                    .inner_margin(Margin::symmetric(18, 5)),
-            )
-            .show(context, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if report.all_ok() {
-                        widgets::badge(ui, i18n::t("health.all_ok"), palette.success);
-                    } else {
-                        for check in &report.checks {
-                            let (color, text) = if check.ok {
-                                (palette.success, format!("{} ok", check.label))
-                            } else {
-                                (palette.error, check.label.to_string())
-                            };
-                            let response = ui
-                                .add(egui::Label::new(
-                                    RichText::new(text).size(11.0).color(color),
-                                ))
-                                .on_hover_text(&check.detail);
-                            let clickable = matches!(
-                                check.fix,
-                                HealthFix::Settings
-                                    | HealthFix::InstallDotnet
-                                    | HealthFix::InstallWebview2
-                            );
-                            if clickable {
-                                let response = response
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .interact(egui::Sense::click());
-                                if response.clicked() {
-                                    match check.fix {
-                                        HealthFix::Settings => open_settings = true,
-                                        HealthFix::InstallDotnet => {
-                                            let _ = open_in_browser(
-                                                "https://dotnet.microsoft.com/download/dotnet/9.0",
-                                            );
-                                        }
-                                        HealthFix::InstallWebview2 => {
-                                            let _ = open_in_browser(
-                                                "https://developer.microsoft.com/microsoft-edge/webview2/",
-                                            );
-                                        }
-                                        HealthFix::None => {}
-                                    }
-                                }
-                            }
-                        }
-                        if ui.small_button(i18n::t("health.fix")).clicked() {
-                            open_settings = true;
-                        }
-                    }
-                });
-            });
-
-        if open_settings {
-            self.tab = Tab::Settings;
-        }
+    /// Re-runs the environment probes against the current configuration.
+    /// Called on demand from Settings and after saving new paths.
+    fn recheck_health(&mut self) {
+        self.health = None;
+        health::probe_async(self.health_sender.clone(), self.config.clone());
     }
 
     /// Global keyboard layer. Text fields keep their own editing keys; only
@@ -2368,8 +2318,6 @@ impl App {
                 ui.add_space(2.0);
                 ui.separator();
             });
-
-        self.draw_health_strip(context, &palette);
 
         if self.log_visible {
             egui::TopBottomPanel::bottom("activity_panel")
@@ -2759,6 +2707,7 @@ impl App {
                         show_password: &mut self.show_password,
                         theme_preference: &mut self.theme_preference,
                         language: &mut self.language,
+                        health: self.health.as_ref(),
                         config_error: self.config_error.as_ref(),
                     },
                     palette,

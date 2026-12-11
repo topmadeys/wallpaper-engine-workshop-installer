@@ -5,6 +5,7 @@ use std::path::Path;
 use egui::{Button, Color32, Id, RichText, Stroke, TextEdit, Ui};
 use wallpaper_workshop_installer::config;
 
+use crate::health::{HealthFix, HealthReport};
 use crate::i18n::{self, Language};
 use crate::model::{FriendlyError, SettingsDraft, TestState, ThemePreference};
 use crate::theme::Palette;
@@ -18,6 +19,7 @@ pub struct SettingsView<'a> {
     pub show_password: &'a mut bool,
     pub theme_preference: &'a mut ThemePreference,
     pub language: &'a mut Language,
+    pub health: Option<&'a HealthReport>,
     pub config_error: Option<&'a FriendlyError>,
 }
 
@@ -32,6 +34,9 @@ pub enum SettingsAction {
     RevealDepot,
     RevealProjects,
     ForgetPassword,
+    RecheckHealth,
+    InstallDotnet,
+    InstallWebview2,
 }
 
 pub fn show(ui: &mut Ui, view: SettingsView<'_>, palette: &Palette) -> Option<SettingsAction> {
@@ -197,6 +202,85 @@ pub fn show(ui: &mut Ui, view: SettingsView<'_>, palette: &Palette) -> Option<Se
 
     widgets::card_frame(palette).show(ui, |ui| {
         ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            widgets::section_heading(
+                ui,
+                i18n::t("settings.health_title"),
+                i18n::t("settings.health_subtitle"),
+                palette,
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(i18n::t("settings.health_recheck")).clicked() {
+                    action = Some(SettingsAction::RecheckHealth);
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        match view.health {
+            Some(report) => {
+                if report.all_ok() {
+                    widgets::badge(ui, i18n::t("health.all_ok"), palette.success);
+                    ui.add_space(4.0);
+                }
+                for check in &report.checks {
+                    ui.horizontal_wrapped(|ui| {
+                        let color = if check.ok {
+                            palette.success
+                        } else {
+                            palette.error
+                        };
+                        ui.label(RichText::new("●").size(10.0).color(color));
+                        ui.label(
+                            RichText::new(i18n::t(check.label))
+                                .size(12.0)
+                                .strong()
+                                .color(palette.text),
+                        );
+                        if !check.ok {
+                            ui.label(
+                                RichText::new(i18n::t("health.missing"))
+                                    .size(11.0)
+                                    .color(palette.error),
+                            );
+                        }
+                        ui.label(
+                            RichText::new(check.detail.as_str())
+                                .size(11.0)
+                                .color(palette.muted),
+                        );
+                        if !check.ok {
+                            match check.fix {
+                                HealthFix::InstallDotnet => {
+                                    if ui.small_button(i18n::t("health.install")).clicked() {
+                                        action = Some(SettingsAction::InstallDotnet);
+                                    }
+                                }
+                                HealthFix::InstallWebview2 => {
+                                    if ui.small_button(i18n::t("health.install")).clicked() {
+                                        action = Some(SettingsAction::InstallWebview2);
+                                    }
+                                }
+                                HealthFix::Settings | HealthFix::None => {}
+                            }
+                        }
+                    });
+                }
+            }
+            None => {
+                ui.label(
+                    RichText::new(i18n::t("health.checking"))
+                        .size(11.5)
+                        .color(palette.muted),
+                );
+            }
+        }
+    });
+
+    ui.add_space(10.0);
+
+    widgets::card_frame(palette).show(ui, |ui| {
+        ui.set_width(ui.available_width());
         widgets::section_heading(
             ui,
             i18n::t("settings.appearance_title"),
@@ -212,15 +296,26 @@ pub fn show(ui: &mut Ui, view: SettingsView<'_>, palette: &Palette) -> Option<Se
             ] {
                 ui.selectable_value(view.theme_preference, option, option.label());
             }
-            ui.separator();
-            for option in [Language::English, Language::German] {
-                if ui
-                    .selectable_value(view.language, option, option.label())
-                    .changed()
-                {
-                    i18n::set_language(option);
-                }
-            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(i18n::t("settings.language_label"))
+                    .size(12.0)
+                    .color(palette.muted),
+            );
+            egui::ComboBox::from_id_salt("language_select")
+                .selected_text(view.language.label())
+                .show_ui(ui, |ui| {
+                    for option in Language::ALL {
+                        if ui
+                            .selectable_value(view.language, option, option.label())
+                            .changed()
+                        {
+                            i18n::set_language(option);
+                        }
+                    }
+                });
         });
         ui.label(
             RichText::new(i18n::t("settings.system_hint"))

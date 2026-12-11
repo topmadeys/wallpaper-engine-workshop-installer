@@ -142,12 +142,12 @@ automatically in every locale, including builds that draw it outside a standard
 dialog.
 
 On startup the app probes the downloader executable, the .NET 9 runtime,
-WebView2, and the `myprojects` folder. A strip under the header only appears
-when something is missing, with a one-click link to the relevant download or to
-Settings.
+WebView2, and the `myprojects` folder. Results appear in **Settings > Environment
+checks**, with a one-click link to the relevant download and a **Recheck**
+button. Saving or reloading the configuration re-runs them.
 
-Settings also switches the interface language between **English** and
-**German**. The switch applies immediately and is remembered; backend and
+Settings also switches the interface language between **English**, **German**,
+and **Finnish**. The change applies immediately and is remembered; backend and
 downloader messages stay in English.
 
 Settings edits the same `config.toml` as the CLI. Paths must exist before saving;

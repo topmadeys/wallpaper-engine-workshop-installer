@@ -16,13 +16,17 @@ pub enum Language {
     #[default]
     English,
     German,
+    Finnish,
 }
 
 impl Language {
+    pub const ALL: [Language; 3] = [Language::English, Language::German, Language::Finnish];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::English => "English",
             Self::German => "Deutsch",
+            Self::Finnish => "Suomi",
         }
     }
 
@@ -30,12 +34,14 @@ impl Language {
         match self {
             Self::English => 0,
             Self::German => 1,
+            Self::Finnish => 2,
         }
     }
 
     fn from_index(index: u8) -> Self {
         match index {
             1 => Self::German,
+            2 => Self::Finnish,
             _ => Self::English,
         }
     }
@@ -57,6 +63,7 @@ pub fn t(key: &'static str) -> &'static str {
     match language() {
         Language::English => english(key).unwrap_or("?"),
         Language::German => german(key).or_else(|| english(key)).unwrap_or("?"),
+        Language::Finnish => finnish(key).or_else(|| english(key)).unwrap_or("?"),
     }
 }
 
@@ -77,6 +84,17 @@ macro_rules! english_catalog {
 macro_rules! german_catalog {
     ($($key:literal => $value:literal),+ $(,)?) => {
         fn german(key: &str) -> Option<&'static str> {
+            match key {
+                $($key => Some($value),)+
+                _ => None,
+            }
+        }
+    };
+}
+
+macro_rules! finnish_catalog {
+    ($($key:literal => $value:literal),+ $(,)?) => {
+        fn finnish(key: &str) -> Option<&'static str> {
             match key {
                 $($key => Some($value),)+
                 _ => None,
@@ -223,6 +241,9 @@ english_catalog! {
     "settings.forget" => "Forget saved",
     "settings.password_without_user" => "A password without a username is rejected. Add a username or clear the password.",
     "settings.guard_hint" => "If Steam asks for a code, the GUI opens a Steam Guard dialog during the download. Set both a username and password; without a password it cannot answer the login prompt.",
+    "settings.health_title" => "Environment checks",
+    "settings.health_subtitle" => "Downloader, .NET runtime, WebView2, and the myprojects folder.",
+    "settings.health_recheck" => "Recheck",
     "settings.apply_title" => "Apply changes",
     "settings.apply_subtitle" => "Saving validates both paths before writing the shared config file.",
     "settings.save" => "Save settings",
@@ -273,7 +294,9 @@ english_catalog! {
     "health.dotnet" => ".NET 9",
     "health.webview" => "WebView2",
     "health.projects" => "myprojects",
-    "health.fix" => "Fix in Settings",
+    "health.install" => "Install",
+    "health.checking" => "Checking...",
+    "health.missing" => "Missing",
 
     "toast.installed_title" => "Installed",
     "toast.installed_body" => "{} is ready in Wallpaper Engine.",
@@ -421,6 +444,9 @@ german_catalog! {
     "settings.forget" => "Gespeichertes löschen",
     "settings.password_without_user" => "Ein Passwort ohne Benutzername wird abgelehnt. Benutzername ergänzen oder Passwort löschen.",
     "settings.guard_hint" => "Fragt Steam nach einem Code, öffnet die GUI während des Downloads einen Steam-Guard-Dialog. Benutzername und Passwort setzen; ohne Passwort kann die Anmeldung nicht beantwortet werden.",
+    "settings.health_title" => "Umgebungsprüfungen",
+    "settings.health_subtitle" => "Downloader, .NET-Laufzeit, WebView2 und der myprojects-Ordner.",
+    "settings.health_recheck" => "Erneut prüfen",
     "settings.apply_title" => "Änderungen anwenden",
     "settings.apply_subtitle" => "Beim Speichern werden beide Pfade geprüft, bevor die gemeinsame Datei geschrieben wird.",
     "settings.save" => "Einstellungen speichern",
@@ -471,7 +497,9 @@ german_catalog! {
     "health.dotnet" => ".NET 9",
     "health.webview" => "WebView2",
     "health.projects" => "myprojects",
-    "health.fix" => "In Einstellungen beheben",
+    "health.install" => "Installieren",
+    "health.checking" => "Prüfe...",
+    "health.missing" => "Fehlt",
 
     "toast.installed_title" => "Installiert",
     "toast.installed_body" => "{} ist in Wallpaper Engine bereit.",
@@ -481,21 +509,225 @@ german_catalog! {
     "toast.update_ready" => "Update geladen. Die App startet zum Abschluss neu.",
 }
 
+finnish_catalog! {
+    "tab.queue" => "Jono",
+    "tab.history" => "Historia",
+    "tab.browse" => "Selaa",
+    "tab.installed" => "Asennetut",
+    "tab.settings" => "Asetukset",
+
+    "common.cancel" => "Peruuta",
+    "common.retry" => "Yritä uudelleen",
+    "common.open_folder" => "Avaa kansio",
+    "common.copy" => "Kopioi",
+    "common.copy_all" => "Kopioi kaikki",
+    "common.clear" => "Tyhjennä",
+    "common.save" => "Tallenna",
+    "common.reload" => "Lataa uudelleen",
+    "common.revert" => "Palauta",
+    "common.test" => "Testaa",
+    "common.select_exe" => "Valitse exe...",
+    "common.select_folder" => "Valitse kansio...",
+    "common.show" => "Näytä",
+    "common.hide" => "Piilota",
+    "common.dismiss" => "Sulje",
+    "common.refresh" => "Päivitä",
+    "common.search" => "Hae",
+    "common.sort" => "Lajittele",
+    "common.name" => "Nimi",
+    "common.size" => "Koko",
+    "common.newest" => "Uusin",
+    "common.all" => "Kaikki",
+    "common.warnings" => "Varoitukset",
+    "common.errors" => "Virheet",
+    "common.none" => "Ei mitään",
+    "common.open_settings" => "Avaa asetukset",
+    "common.reveal" => "Näytä",
+
+    "header.settings" => "Asetukset",
+    "header.show_activity" => "Näytä tapahtumat",
+    "header.hide_activity" => "Piilota tapahtumat",
+    "header.open_projects" => "Avaa myprojects",
+    "header.theme_light" => "Vaalea tila",
+    "header.theme_dark" => "Tumma tila",
+    "header.active" => "{} aktiivista",
+
+    "queue.title" => "Latausjono",
+    "queue.subtitle" => "Liitä Workshop-linkki, vedä sellainen ikkunaan tai valitse Selaa-välilehdeltä.",
+    "queue.add_title" => "Lisää taustakuva",
+    "queue.add_hint" => "Liitä Steam Community -linkki, steam://-linkki tai numeerinen Workshop-ID.",
+    "queue.detected_one" => "Kohde #{} havaittu",
+    "queue.detected_many" => "{} kohdetta havaittu",
+    "queue.item_count" => "{} kohdetta",
+    "queue.add_many" => "Lisää {} kohdetta",
+    "queue.clear_input" => "Tyhjennä syöte",
+    "queue.placeholder" => "https://steamcommunity.com/sharedfiles/filedetails/?id=...",
+    "queue.add" => "Lisää jonoon",
+    "queue.empty_title" => "Jono on tyhjä",
+    "queue.empty_body" => "Liitä Workshop-linkki ylle tai vedä sellainen mihin tahansa ikkunaan.",
+    "queue.clear_finished" => "Tyhjennä valmiit",
+    "queue.retry_failed" => "Yritä epäonnistuneita uudelleen",
+    "queue.pause" => "Keskeytä jono",
+    "queue.resume" => "Jatka jonoa",
+    "queue.paused" => "Keskeytetty",
+    "queue.cancel" => "Peruuta",
+    "queue.remove" => "Poista",
+    "queue.view_workshop" => "Näytä Workshopissa",
+    "queue.copy_id" => "Kopioi ID",
+    "queue.open_folder" => "Avaa kansio",
+    "queue.status.queued" => "Jonossa",
+    "queue.status.preparing" => "Valmistellaan",
+    "queue.status.downloading" => "Ladataan",
+    "queue.status.inspecting" => "Tarkistetaan",
+    "queue.status.installing" => "Asennetaan",
+    "queue.status.done" => "Asennettu",
+    "queue.status.failed" => "Epäonnistui",
+    "queue.status.cancelling" => "Perutaan",
+    "queue.status.cancelled" => "Peruttu",
+    "queue.eta_left" => "{} jäljellä",
+    "queue.estimating" => "arvioidaan...",
+
+    "history.title" => "Asennushistoria",
+    "history.subtitle" => "Uusin ensin. Hae otsikolla tai Workshop-ID:llä.",
+    "history.search_hint" => "Hae otsikkoa tai ID:tä",
+    "history.filter.installed" => "Asennettu",
+    "history.filter.failed" => "Epäonnistui",
+    "history.clear" => "Tyhjennä historia",
+    "history.empty_title" => "Ei asennuksia vielä",
+    "history.empty_body" => "Kohteet näkyvät täällä, kun asennus valmistuu tai epäonnistuu.",
+    "history.no_match_title" => "Ei osumia historiassa",
+    "history.no_match_body" => "Kokeile lyhyempää hakua tai toista suodatinta.",
+    "history.count" => "{} näytetty",
+    "history.showing_last" => "Näytetään uusimmat {} / {}",
+    "history.today" => "Tänään",
+    "history.yesterday" => "Eilen",
+
+    "browse.hero_title" => "Löydä taustakuva",
+    "browse.hero_body" => "Sulautettu selain avaa Wallpaper Engine Workshopin. Jokainen vierailtu kohdesivu lisätään tänne automaattisesti.",
+    "browse.open" => "Avaa Workshop-selain",
+    "browse.close" => "Sulje selain",
+    "browse.open_hint" => "Selain toimii omassa ikkunassaan. Vieraillut linkit kerätään poistumatta sivulta.",
+    "browse.pending_title" => "Kerätty tässä istunnossa",
+    "browse.install_all" => "Asenna kaikki",
+    "browse.install_selected" => "Asenna valitut",
+    "browse.none_pending" => "Linkkejä ei ole vielä kerätty. Avaa selain ja napsauta taustakuvaa.",
+    "browse.recent" => "Äskettäin asennetut",
+    "browse.loading_meta" => "Ladataan tietoja...",
+
+    "installed.title" => "Asennetut taustakuvat",
+    "installed.subtitle" => "Kaikki myprojects-kansiostasi löytyvät.",
+    "installed.refresh" => "Päivitä",
+    "installed.open_root" => "Avaa myprojects",
+    "installed.empty_title" => "Taustakuvia ei ole vielä asennettu",
+    "installed.empty_body" => "Jonoita jotain Selaa-välilehdeltä, niin se näkyy täällä.",
+    "installed.open" => "Avaa",
+    "installed.delete" => "Poista",
+    "installed.workshop" => "Workshop",
+    "installed.no_match" => "Haku ei vastaa yhtään taustakuvaa.",
+    "installed.search_hint" => "Hae asennettuja taustakuvia",
+    "installed.sort" => "Lajittele",
+
+    "settings.paths_title" => "Asennuspolut",
+    "settings.paths_subtitle" => "Samat arvot, jotka komentorivityökalu lukee config.toml-tiedostosta.",
+    "settings.depot_label" => "DepotDownloaderMod-suoritettava",
+    "settings.depot_hint" => "Absoluuttinen polku tai polku suhteessa config.toml-kansioon.",
+    "settings.projects_label" => "Wallpaper Enginen myprojects-kansio",
+    "settings.projects_hint" => "Yleensä <SteamLibrary>/steamapps/common/wallpaper_engine/projects/myprojects.",
+    "settings.appearance_title" => "Ulkoasu",
+    "settings.appearance_subtitle" => "Muutokset tulevat voimaan heti ja muistetaan käynnistysten välillä.",
+    "settings.system_hint" => "Järjestelmä seuraa Windowsin sovellusväriä.",
+    "settings.language_label" => "Kieli",
+    "settings.language_hint" => "Vain käyttöliittymä vaihtuu; laturin tulosteet pysyvät englanniksi.",
+    "settings.steam_title" => "Steam-tili",
+    "settings.steam_subtitle" => "Valinnainen. Wallpaper Engine on maksullinen sovellus, joten yleensä tarvitaan sen omistava tili.",
+    "settings.username_label" => "Käyttäjänimi",
+    "settings.username_hint" => "Jätä tyhjäksi anonyymia istuntoa varten.",
+    "settings.password_label" => "Salasana",
+    "settings.password_hint" => "Tallennettu Windowsin tunnistetietojen hallintaan. Jätä tyhjäksi säilyttääksesi tallennetun salasanan.",
+    "settings.forget" => "Unohda tallennettu",
+    "settings.password_without_user" => "Salasana ilman käyttäjänimeä hylätään. Lisää käyttäjänimi tai tyhjennä salasana.",
+    "settings.guard_hint" => "Jos Steam kysyy koodia, GUI avaa Steam Guard -ikkunan latauksen aikana. Aseta käyttäjänimi ja salasana; ilman salasanaa kirjautumispyyntöön ei voi vastata.",
+    "settings.health_title" => "Ympäristön tarkistukset",
+    "settings.health_subtitle" => "Laturi, .NET-ajonaikainen, WebView2 ja myprojects-kansio.",
+    "settings.health_recheck" => "Tarkista uudelleen",
+    "settings.apply_title" => "Tallenna muutokset",
+    "settings.apply_subtitle" => "Tallennus tarkistaa molemmat polut ennen yhteisen asetustiedoston kirjoittamista.",
+    "settings.save" => "Tallenna asetukset",
+    "settings.test" => "Testaa kokoonpano",
+    "settings.config_title" => "Yhteinen asetustiedosto",
+    "settings.config_subtitle" => "GUI ja CLI käyttävät täsmälleen tätä tiedostoa, joten muutokset pysyvät synkronissa.",
+    "settings.open_config" => "Avaa config.toml",
+
+    "dialog.update_title" => "Päivitys saatavilla",
+    "dialog.update_body" => "Wallpaper Workshop {} on valmis ladattavaksi.",
+    "dialog.update_notes" => "Mitä muuttui",
+    "dialog.update_size" => "Latauskoko: {}",
+    "dialog.update_now" => "Päivitä",
+    "dialog.later" => "Peruuta",
+    "dialog.update_busy" => "Lopeta aktiivinen lataus ensin; päivittäjä sulkee Workshop-selaimen tiedostoja korvatessaan.",
+    "dialog.guard_title" => "Steam Guard -koodi",
+    "dialog.guard_body" => "Steam lähetti koodin sähköpostiisi tai vahvistinsovellukseesi. Syötä se jatkaaksesi latausta.",
+    "dialog.guard_code" => "Koodi",
+    "dialog.guard_continue" => "Jatka",
+    "dialog.shortcut_title" => "Luodaanko pikakuvakkeet?",
+    "dialog.shortcut_body" => "Sijoita Wallpaper Workshop -pikakuvake paikkaan, josta sen löydät.",
+    "dialog.shortcut_desktop" => "Työpöytä",
+    "dialog.shortcut_start" => "Käynnistä-valikko",
+    "dialog.shortcut_create" => "Luo pikakuvakkeet",
+    "dialog.shortcut_skip" => "Ei nyt",
+    "dialog.delete_title" => "Poistetaanko taustakuva?",
+    "dialog.delete_body" => "Kansio siirretään roskakoriin, joten sen voi palauttaa.",
+    "dialog.delete_confirm" => "Siirrä roskakoriin",
+    "dialog.close_title" => "Lataukset ovat vielä käynnissä",
+    "dialog.close_body" => "Sulkeminen pysäyttää alla olevat tehtävät.",
+    "dialog.close_keep" => "Jatka lataamista",
+    "dialog.close_stop" => "Pysäytä ja sulje",
+    "dialog.close_installing" => "Asennus on vielä kesken. Sovellus sulkeutuu heti, kun se on turvallista.",
+
+    "logs.title" => "Tapahtumat",
+    "logs.show" => "Näytä tapahtumat",
+    "logs.hide" => "Piilota",
+    "logs.clear" => "Tyhjennä",
+    "logs.copy_all" => "Kopioi kaikki",
+    "logs.save" => "Tallenna loki...",
+    "logs.auto_scroll" => "Automaattinen vieritys",
+    "logs.empty" => "Laturin tulosteet näkyvät täällä.",
+    "logs.filter" => "Suodatin",
+    "logs.showing_last" => "Näytetään viimeiset {} / {} riviä.",
+
+    "health.all_ok" => "Kaikki tarkistukset läpäisty",
+    "health.depot" => "DepotDownloader",
+    "health.dotnet" => ".NET 9",
+    "health.webview" => "WebView2",
+    "health.projects" => "myprojects",
+    "health.install" => "Asenna",
+    "health.checking" => "Tarkistetaan...",
+    "health.missing" => "Puuttuu",
+
+    "toast.installed_title" => "Asennettu",
+    "toast.installed_body" => "{} on valmis Wallpaper Enginessä.",
+    "toast.failed_title" => "Asennus epäonnistui",
+    "toast.deleted_title" => "Siirretty roskakoriin",
+    "toast.copied" => "Kopioitu leikepöydälle",
+    "toast.update_ready" => "Päivitys ladattu. Sovellus käynnistyy uudelleen viimeistelläkseen.",
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn every_key_has_both_languages() {
+    fn every_key_has_all_languages() {
         for key in KEYS {
             assert_ne!(english(key), None, "missing English for {key}");
             assert_ne!(german(key), None, "missing German for {key}");
+            assert_ne!(finnish(key), None, "missing Finnish for {key}");
         }
     }
 
     #[test]
     fn unknown_keys_do_not_panic() {
-        set_language(Language::German);
+        set_language(Language::Finnish);
         assert_eq!(t("no.such.key"), "?");
     }
 }
