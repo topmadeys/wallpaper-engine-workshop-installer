@@ -1,6 +1,6 @@
-[package]
+﻿[package]
 name = "wallpaper-workshop-gui"
-version = "1.6.1"
+version = "1.6.2"
 edition = "2021"
 rust-version = "1.81"
 description = "Desktop GUI for the Wallpaper Workshop Installer."

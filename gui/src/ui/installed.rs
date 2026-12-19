@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use egui::{
-    Align, Button, ComboBox, CornerRadius, Frame, Label, Layout, Margin, RichText, Sense, Stroke,
-    TextEdit, Ui, Vec2,
+    Align, Button, Color32, ComboBox, CornerRadius, FontId, Frame, Label, Layout, Margin, RichText,
+    Sense, Stroke, TextEdit, Ui, Vec2,
 };
 
 use crate::i18n;
@@ -182,12 +182,22 @@ pub fn show(ui: &mut Ui, view: InstalledView<'_>, palette: &Palette) -> Option<I
             const MAX_IMAGE: f32 = 184.0;
             const MIN_CARD: f32 = 148.0;
 
-            let available = (ui.available_width() - 14.0).max(MIN_CARD);
+            // Cards must be wide enough for their button row, otherwise the
+            // three buttons wrap on Workshop cards. The widest row decides.
+            let min_card = visible
+                .iter()
+                .map(|item| action_row_width(ui, item) + CARD_PADDING)
+                .fold(MIN_CARD, f32::max);
+
+            let available = (ui.available_width() - 14.0).max(min_card);
             let columns =
-                (((available + GAP) / (MIN_CARD + GAP)).floor() as usize).clamp(1, visible.len());
+                (((available + GAP) / (min_card + GAP)).floor() as usize).clamp(1, visible.len());
+            // A long translation can push the row past MAX_IMAGE; the card grows
+            // rather than wrapping the buttons.
+            let max_image = MAX_IMAGE.max(min_card - CARD_PADDING);
             let image_width = ((available - GAP * (columns - 1) as f32) / columns as f32
                 - CARD_PADDING)
-                .clamp(MIN_IMAGE, MAX_IMAGE);
+                .clamp(MIN_IMAGE, max_image);
 
             for row in visible.chunks(columns) {
                 ui.horizontal(|ui| {
@@ -211,6 +221,12 @@ pub fn show(ui: &mut Ui, view: InstalledView<'_>, palette: &Palette) -> Option<I
 
     action
 }
+
+// Card action buttons. The sizes are shared with the grid so a card is never
+// narrower than its button row.
+const ACTION_TEXT_SIZE: f32 = 11.0;
+const ACTION_MIN_WIDTH: f32 = 46.0;
+const ACTION_GAP: f32 = 4.0;
 
 fn tile(
     ui: &mut Ui,
@@ -276,9 +292,10 @@ fn tile(
                 ui.label(RichText::new(subtitle).size(11.0).color(palette.muted));
                 ui.add_space(5.0);
 
-                // Wraps instead of overflowing when the card is narrow.
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                // One row, flush left, never wrapped. The grid keeps cards wide
+                // enough for three buttons, measured with the same padding.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(ACTION_GAP, ACTION_GAP);
 
                     if small_button(ui, i18n::t("installed.open"), false, palette).clicked() {
                         action = Some(InstalledAction::OpenFolder(item.path.clone()));
@@ -305,12 +322,31 @@ fn tile(
 fn small_button(ui: &mut Ui, text: &str, danger: bool, palette: &Palette) -> egui::Response {
     let color = if danger { palette.error } else { palette.text };
     let response = ui.add(
-        Button::new(RichText::new(text).size(11.0).color(color))
+        Button::new(RichText::new(text).size(ACTION_TEXT_SIZE).color(color))
             .fill(palette.input)
             .stroke(Stroke::new(1.0_f32, palette.border))
-            .min_size(Vec2::new(46.0, 24.0)),
+            .min_size(Vec2::new(ACTION_MIN_WIDTH, 24.0)),
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Width the card's action row needs: every button is its text plus the
+/// button padding, floored at the minimum width, with a small gap between.
+fn action_row_width(ui: &Ui, item: &InstalledItem) -> f32 {
+    let mut texts = vec![i18n::t("installed.open")];
+    if item.workshop_id.is_some() {
+        texts.push(i18n::t("installed.workshop"));
+    }
+    texts.push(i18n::t("installed.delete"));
+
+    let font = FontId::proportional(ACTION_TEXT_SIZE);
+    let pad_x = ui.spacing().button_padding.x;
+    let widths = texts.iter().map(|text| {
+        let galley = ui
+            .fonts(|fonts| fonts.layout_no_wrap((*text).to_owned(), font.clone(), Color32::WHITE));
+        (galley.size().x + 2.0 * pad_x).max(ACTION_MIN_WIDTH)
+    });
+    widths.sum::<f32>() + ACTION_GAP * (texts.len() - 1) as f32
 }
 
 fn placeholder(ui: &mut Ui, item: &InstalledItem, palette: &Palette, size: f32) {
