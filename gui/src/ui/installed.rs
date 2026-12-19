@@ -32,11 +32,11 @@ impl InstalledSort {
 
     fn apply(self, items: &mut [InstalledItem]) {
         match self {
-            Self::Newest => items.sort_by(|left, right| right.modified.cmp(&left.modified)),
+            Self::Newest => items.sort_by_key(|item| std::cmp::Reverse(item.modified)),
             Self::Name => {
                 items.sort_by_key(|item| item.title.to_lowercase());
             }
-            Self::Size => items.sort_by(|left, right| right.size_bytes.cmp(&left.size_bytes)),
+            Self::Size => items.sort_by_key(|item| std::cmp::Reverse(item.size_bytes)),
         }
     }
 }
